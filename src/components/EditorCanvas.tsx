@@ -16,6 +16,7 @@ import {
   Info,
   Loader2,
   Minus,
+  PenTool,
   Pipette,
   Plus,
   RotateCcw,
@@ -28,6 +29,7 @@ import type {
   DetectedTextItem,
   EditedTextItem,
   EditorToolMode,
+  ImageStamp,
   NormalizedRect,
   PageState,
   RedactionBox,
@@ -54,6 +56,8 @@ interface EditorCanvasProps {
   onDeleteRedaction: (id: string) => void;
   onUpsertEditedText: (item: EditedTextItem) => void;
   onResetEditedText: (id: string) => void;
+  onUpdateStamp: (id: string, patch: Partial<ImageStamp>) => void;
+  onDeleteStamp: (id: string) => void;
   onApplyCropCurrent: (crop: NormalizedRect) => void;
   onApplyCropAll: (crop: NormalizedRect) => void;
   onResetCrop: () => void;
@@ -71,7 +75,7 @@ interface DrawRedactState {
 type DragAction = 'move' | 'nw' | 'ne' | 'se' | 'sw';
 
 interface DragOverlayState {
-  kind: 'text' | 'redact' | 'edited-text';
+  kind: 'text' | 'redact' | 'edited-text' | 'stamp';
   action: DragAction;
   id: string;
   startClientX: number;
@@ -125,6 +129,8 @@ export function EditorCanvas({
   onDeleteRedaction,
   onUpsertEditedText,
   onResetEditedText,
+  onUpdateStamp,
+  onDeleteStamp,
   onApplyCropCurrent,
   onApplyCropAll,
   onResetCrop,
@@ -386,6 +392,15 @@ export function EditorCanvas({
               yRatio: curr.currentYRatio,
             });
           }
+        } else if (curr.kind === 'stamp') {
+          onUpdateStamp(curr.id, {
+            rect: clampNormalizedRect({
+              xRatio: curr.currentXRatio,
+              yRatio: curr.currentYRatio,
+              wRatio: curr.currentWRatio,
+              hRatio: curr.currentHRatio,
+            }),
+          });
         } else {
           onUpdateRedaction(curr.id, {
             rect: clampNormalizedRect({
@@ -409,6 +424,7 @@ export function EditorCanvas({
     isDraggingOverlay,
     onUpdateTextOverlay,
     onUpdateRedaction,
+    onUpdateStamp,
     onUpsertEditedText,
     pageState.editedTexts,
   ]);
@@ -676,6 +692,11 @@ export function EditorCanvas({
       ? pageState.editedTexts.find((e) => e.id === selectedOverlay.id) ?? null
       : null;
 
+  const selectedStamp =
+    selectedOverlay?.kind === 'stamp'
+      ? pageState.stamps.find((s) => s.id === selectedOverlay.id) ?? null
+      : null;
+
   const stageCursorClass =
     isSamplingBg || toolMode === 'redact' || toolMode === 'crop'
       ? 'cursor-crosshair-tool'
@@ -720,7 +741,8 @@ export function EditorCanvas({
         toolMode === 'redact' ||
         selectedText !== null ||
         selectedRedaction !== null ||
-        selectedEditedText !== null) && (
+        selectedEditedText !== null ||
+        selectedStamp !== null) && (
         <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-white px-4 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
           {selectedText ? (
             <>
@@ -884,6 +906,28 @@ export function EditorCanvas({
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Restore Original
+              </button>
+            </>
+          ) : selectedStamp ? (
+            <>
+              <div className="flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
+                <PenTool className="h-3.5 w-3.5" />
+                <span className="font-medium">
+                  {selectedStamp.kind === 'signature'
+                    ? 'Selected Signature'
+                    : 'Selected Image Stamp'}
+                </span>
+              </div>
+              <span className="text-slate-500 dark:text-slate-400">
+                Drag to move or use corner handles to resize
+              </span>
+              <button
+                type="button"
+                onClick={() => onDeleteStamp(selectedStamp.id)}
+                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
               </button>
             </>
           ) : toolMode === 'edit-text' ? (
@@ -1327,6 +1371,92 @@ export function EditorCanvas({
                 ].join(' ')}
               >
                 {overlay.text || ' '}
+              </div>
+            );
+          })}
+
+          {/* 4.5. Signature & Image Stamps */}
+          {pageState.stamps.map((stamp) => {
+            const isSelected =
+              selectedOverlay?.kind === 'stamp' && selectedOverlay.id === stamp.id;
+            const isDraggingThis =
+              dragOverlay?.kind === 'stamp' && dragOverlay.id === stamp.id;
+            const leftRatio = isDraggingThis ? dragOverlay.currentXRatio : stamp.rect.xRatio;
+            const topRatio = isDraggingThis ? dragOverlay.currentYRatio : stamp.rect.yRatio;
+            const widthRatio = isDraggingThis ? dragOverlay.currentWRatio : stamp.rect.wRatio;
+            const heightRatio = isDraggingThis ? dragOverlay.currentHRatio : stamp.rect.hRatio;
+
+            const startStampDrag = (
+              action: DragAction,
+              e: PointerEvent<HTMLDivElement>,
+            ): void => {
+              if (toolMode === 'crop' || toolMode === 'edit-text') {
+                return;
+              }
+              e.stopPropagation();
+              onSelectOverlay({ kind: 'stamp', id: stamp.id });
+              const initialDrag: DragOverlayState = {
+                kind: 'stamp',
+                action,
+                id: stamp.id,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                originXRatio: stamp.rect.xRatio,
+                originYRatio: stamp.rect.yRatio,
+                originWRatio: stamp.rect.wRatio,
+                originHRatio: stamp.rect.hRatio,
+                currentXRatio: stamp.rect.xRatio,
+                currentYRatio: stamp.rect.yRatio,
+                currentWRatio: stamp.rect.wRatio,
+                currentHRatio: stamp.rect.hRatio,
+              };
+              dragOverlayRef.current = initialDrag;
+              setDragOverlay(initialDrag);
+            };
+
+            const stampHandles: Array<{
+              action: Exclude<DragAction, 'move'>;
+              className: string;
+            }> = [
+              { action: 'nw', className: '-top-1.5 -left-1.5 cursor-nwse-resize' },
+              { action: 'ne', className: '-top-1.5 -right-1.5 cursor-nesw-resize' },
+              { action: 'se', className: '-bottom-1.5 -right-1.5 cursor-nwse-resize' },
+              { action: 'sw', className: '-bottom-1.5 -left-1.5 cursor-nesw-resize' },
+            ];
+
+            return (
+              <div
+                key={stamp.id}
+                onPointerDown={(e) => startStampDrag('move', e)}
+                style={{
+                  left: `${leftRatio * 100}%`,
+                  top: `${topRatio * 100}%`,
+                  width: `${widthRatio * 100}%`,
+                  height: `${heightRatio * 100}%`,
+                }}
+                className={[
+                  'cursor-move-item absolute z-[12] select-none',
+                  isSelected
+                    ? 'ring-2 ring-blue-600 ring-offset-1'
+                    : 'hover:ring-1 hover:ring-blue-500/70',
+                ].join(' ')}
+              >
+                <img
+                  src={stamp.dataUrl}
+                  alt={stamp.kind === 'signature' ? 'Signature' : 'Image stamp'}
+                  className="pointer-events-none h-full w-full object-fill"
+                  draggable={false}
+                />
+                {isSelected &&
+                  toolMode !== 'crop' &&
+                  toolMode !== 'edit-text' &&
+                  stampHandles.map((handle) => (
+                    <div
+                      key={handle.action}
+                      onPointerDown={(e) => startStampDrag(handle.action, e)}
+                      className={`absolute h-2.5 w-2.5 rounded-sm border border-white bg-blue-600 shadow ${handle.className}`}
+                    />
+                  ))}
               </div>
             );
           })}

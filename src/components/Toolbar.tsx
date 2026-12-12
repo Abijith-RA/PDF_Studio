@@ -7,6 +7,7 @@ import {
   Loader2,
   Maximize2,
   MousePointer2,
+  PenTool,
   Redo2,
   Scissors,
   TextCursorInput,
@@ -31,6 +32,7 @@ interface ToolbarProps {
   onUndo: () => void;
   onRedo: () => void;
   onUploadNew: () => void;
+  onOpenSignatureModal: () => void;
   onOpenExtractModal: () => void;
   extractSelectionCount: number;
   outputFilename: string;
@@ -55,6 +57,7 @@ export function Toolbar({
   onUndo,
   onRedo,
   onUploadNew,
+  onOpenSignatureModal,
   onOpenExtractModal,
   extractSelectionCount,
   outputFilename,
@@ -197,12 +200,21 @@ export function Toolbar({
 
         <button
           type="button"
+          onClick={onOpenSignatureModal}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 dark:hover:text-white"
+        >
+          <PenTool className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+          <span className="hidden md:inline">Sign / Image</span>
+        </button>
+
+        <button
+          type="button"
           onClick={onOpenExtractModal}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 dark:hover:text-white"
         >
           <Scissors className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
           <span>
-            Extract Pages
+            Extract
             {extractSelectionCount > 0 ? ` (${extractSelectionCount})` : ''}
           </span>
         </button>

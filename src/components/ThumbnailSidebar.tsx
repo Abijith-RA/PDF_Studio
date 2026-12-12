@@ -59,7 +59,10 @@ export function ThumbnailSidebar({
           const isActive = index === activePageIndex;
           const isChecked = selectedForExtract.has(index);
           const editCount =
-            page.texts.length + page.redactions.length + page.editedTexts.length;
+            page.texts.length +
+            page.redactions.length +
+            page.editedTexts.length +
+            page.stamps.length;
 
           return (
             <div

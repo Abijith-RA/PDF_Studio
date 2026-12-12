@@ -42,6 +42,14 @@ export interface EditedTextItem {
   isBold: boolean;
 }
 
+export interface ImageStamp {
+  id: string;
+  kind: 'signature' | 'image';
+  dataUrl: string;
+  rect: NormalizedRect;
+  aspectRatio: number;
+}
+
 export interface PageState {
   id: string;
   originalIndex: number;
@@ -50,6 +58,7 @@ export interface PageState {
   texts: TextOverlay[];
   redactions: RedactionBox[];
   editedTexts: EditedTextItem[];
+  stamps: ImageStamp[];
   thumbnailUrl: string;
 }
 
@@ -61,6 +70,7 @@ export type SelectedOverlayRef =
   | { kind: 'text'; id: string }
   | { kind: 'redact'; id: string }
   | { kind: 'edited-text'; id: string }
+  | { kind: 'stamp'; id: string }
   | null;
 
 export interface ToastMessage {

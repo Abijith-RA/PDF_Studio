@@ -8,6 +8,7 @@ import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 import { EditorCanvas } from './components/EditorCanvas';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExtractModal } from './components/ExtractModal';
+import { SignatureModal } from './components/SignatureModal';
 import { ThumbnailSidebar } from './components/ThumbnailSidebar';
 import { Toolbar } from './components/Toolbar';
 import { UploadDropzone } from './components/UploadDropzone';
@@ -17,6 +18,7 @@ import type {
   DocumentSnapshot,
   EditedTextItem,
   EditorToolMode,
+  ImageStamp,
   NormalizedRect,
   PageState,
   RedactionBox,
@@ -103,6 +105,7 @@ export function App() {
   const [zoom, setZoom] = useState(1.1);
   const [outputFilename, setOutputFilename] = useState('edited-document.pdf');
   const [isExtractModalOpen, setIsExtractModalOpen] = useState(false);
+  const [isSignatureModalOpen, setIsSignatureModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const pageDimsRef = useRef({ widthPt: 612, heightPt: 792 });
@@ -151,6 +154,7 @@ export function App() {
     setUploadError(null);
     setOutputFilename('edited-document.pdf');
     setIsExtractModalOpen(false);
+    setIsSignatureModalOpen(false);
   }, [destroyCurrentPdfDoc, resetHistory]);
 
   const handleFileSelected = useCallback(
@@ -201,6 +205,7 @@ export function App() {
             texts: [],
             redactions: [],
             editedTexts: [],
+            stamps: [],
             thumbnailUrl,
           });
         }
@@ -331,6 +336,10 @@ export function App() {
                 yRatio: rotatedOrigin.yRatio,
               };
             }),
+            stamps: page.stamps.map((stamp) => ({
+              ...stamp,
+              rect: rotateNormalizedRectCW(stamp.rect),
+            })),
           };
         }),
       );
@@ -466,6 +475,62 @@ export function App() {
         ...page,
         editedTexts: page.editedTexts.filter((et) => et.id !== id),
       }));
+    },
+    [updateActivePage],
+  );
+
+  const handlePlaceStamp = useCallback(
+    (payload: { kind: 'signature' | 'image'; dataUrl: string; aspectRatio: number }) => {
+      const pageRatio =
+        pageDimsRef.current.widthPt / Math.max(1, pageDimsRef.current.heightPt);
+      const wRatio = Math.min(0.45, Math.max(0.18, 0.28));
+      const hRatio = Math.min(
+        0.45,
+        Math.max(0.05, (wRatio * pageRatio) / Math.max(0.1, payload.aspectRatio)),
+      );
+      const stamp: ImageStamp = {
+        id: crypto.randomUUID(),
+        kind: payload.kind,
+        dataUrl: payload.dataUrl,
+        aspectRatio: payload.aspectRatio,
+        rect: {
+          xRatio: Math.max(0.05, (1 - wRatio) / 2),
+          yRatio: Math.max(0.05, (1 - hRatio) / 2),
+          wRatio,
+          hRatio,
+        },
+      };
+      updateActivePage((page) => ({
+        ...page,
+        stamps: [...page.stamps, stamp],
+      }));
+      setToolMode('view');
+      setSelectedOverlay({ kind: 'stamp', id: stamp.id });
+    },
+    [updateActivePage],
+  );
+
+  const handleUpdateStamp = useCallback(
+    (id: string, patch: Partial<ImageStamp>) => {
+      updateActivePage((page) => ({
+        ...page,
+        stamps: page.stamps.map((item) =>
+          item.id === id ? { ...item, ...patch } : item,
+        ),
+      }));
+    },
+    [updateActivePage],
+  );
+
+  const handleDeleteStamp = useCallback(
+    (id: string) => {
+      updateActivePage((page) => ({
+        ...page,
+        stamps: page.stamps.filter((item) => item.id !== id),
+      }));
+      setSelectedOverlay((curr) =>
+        curr?.kind === 'stamp' && curr.id === id ? null : curr,
+      );
     },
     [updateActivePage],
   );
@@ -625,6 +690,8 @@ export function App() {
           handleDeleteTextOverlay(selectedOverlay.id);
         } else if (selectedOverlay.kind === 'redact') {
           handleDeleteRedaction(selectedOverlay.id);
+        } else if (selectedOverlay.kind === 'stamp') {
+          handleDeleteStamp(selectedOverlay.id);
         } else {
           handleResetEditedText(selectedOverlay.id);
           setSelectedOverlay(null);
@@ -636,6 +703,7 @@ export function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     handleDeleteRedaction,
+    handleDeleteStamp,
     handleDeleteTextOverlay,
     handleResetEditedText,
     pdfDoc,
@@ -669,6 +737,7 @@ export function App() {
             onUndo={undo}
             onRedo={redo}
             onUploadNew={resetWorkspace}
+            onOpenSignatureModal={() => setIsSignatureModalOpen(true)}
             onOpenExtractModal={() => setIsExtractModalOpen(true)}
             extractSelectionCount={selectedForExtract.size}
             outputFilename={outputFilename}
@@ -715,6 +784,8 @@ export function App() {
               onDeleteRedaction={handleDeleteRedaction}
               onUpsertEditedText={handleUpsertEditedText}
               onResetEditedText={handleResetEditedText}
+              onUpdateStamp={handleUpdateStamp}
+              onDeleteStamp={handleDeleteStamp}
               onApplyCropCurrent={handleApplyCropCurrent}
               onApplyCropAll={handleApplyCropAll}
               onResetCrop={handleResetCrop}
@@ -729,6 +800,13 @@ export function App() {
               preselectedIndices={Array.from(selectedForExtract)}
               onClose={() => setIsExtractModalOpen(false)}
               onExtract={handleExtractPages}
+            />
+          )}
+
+          {isSignatureModalOpen && (
+            <SignatureModal
+              onClose={() => setIsSignatureModalOpen(false)}
+              onPlaceStamp={handlePlaceStamp}
             />
           )}
         </div>

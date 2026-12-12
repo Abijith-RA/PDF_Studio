@@ -4,6 +4,7 @@ import {
   degrees,
   rgb,
   type PDFFont,
+  type PDFImage,
   type PDFPage,
 } from 'pdf-lib';
 import type { NormalizedRect, PageState } from '../types/pdf';
@@ -163,11 +164,25 @@ function drawNormalizedText(
   });
 }
 
+function decodePngDataUrl(dataUrl: string): Uint8Array {
+  const prefix = 'data:image/png;base64,';
+  const base64 = dataUrl.startsWith(prefix)
+    ? dataUrl.slice(prefix.length)
+    : dataUrl.split(',')[1] ?? '';
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 function applyPageEdits(
   copiedPage: PDFPage,
   pageState: PageState,
   regularFont: PDFFont,
   boldFont: PDFFont,
+  embeddedImages: Map<string, PDFImage>,
 ): void {
   const baseBox = copiedPage.getCropBox() ?? copiedPage.getMediaBox();
   const existingRotation = normalizeRotationAngle(copiedPage.getRotation().angle);
@@ -243,6 +258,29 @@ function applyPageEdits(
     );
   }
 
+  // 4.5. Signature & Image Stamps
+  for (const stamp of pageState.stamps) {
+    const embedded = embeddedImages.get(stamp.dataUrl);
+    if (!embedded) {
+      continue;
+    }
+    const visW = Math.max(4, stamp.rect.wRatio * displayDims.width);
+    const visH = Math.max(4, stamp.rect.hRatio * displayDims.height);
+    const origin = screenNormToPdfPoint(
+      stamp.rect.xRatio,
+      stamp.rect.yRatio + stamp.rect.hRatio,
+      baseBox,
+      totalRotation,
+    );
+    copiedPage.drawImage(embedded, {
+      x: origin.x,
+      y: origin.y,
+      width: visW,
+      height: visH,
+      rotate: degrees(totalRotation),
+    });
+  }
+
   // 5. Page CropBox
   if (pageState.crop) {
     const cropRect = screenNormRectToPdfRect(pageState.crop, baseBox, totalRotation);
@@ -267,12 +305,23 @@ async function buildDocumentFromPageStates(
   const regularFont = await outDoc.embedFont(StandardFonts.Helvetica);
   const boldFont = await outDoc.embedFont(StandardFonts.HelveticaBold);
 
+  const embeddedImages = new Map<string, PDFImage>();
+  for (const page of targetPages) {
+    for (const stamp of page.stamps) {
+      if (!embeddedImages.has(stamp.dataUrl)) {
+        const pngBytes = decodePngDataUrl(stamp.dataUrl);
+        const image = await outDoc.embedPng(pngBytes);
+        embeddedImages.set(stamp.dataUrl, image);
+      }
+    }
+  }
+
   const sourceIndices = targetPages.map((page) => page.originalIndex);
   const copiedPages = await outDoc.copyPages(srcDoc, sourceIndices);
 
   copiedPages.forEach((copiedPage, idx) => {
     const state = targetPages[idx];
-    applyPageEdits(copiedPage, state, regularFont, boldFont);
+    applyPageEdits(copiedPage, state, regularFont, boldFont, embeddedImages);
     outDoc.addPage(copiedPage);
   });
 
