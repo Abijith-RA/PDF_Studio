@@ -1911,6 +1911,7 @@ export function EditorCanvas({
 
               <textarea
                 rows={2}
+                autoFocus
                 value={activeEditDraft.newText}
                 onChange={(e) =>
                   setEditDraft((prev) =>
@@ -1919,7 +1920,7 @@ export function EditorCanvas({
                 }
                 aria-label="Replacement text"
                 placeholder="Enter replacement text (or leave empty to delete)..."
-                className="w-full resize-none rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400"
+                className="w-full resize-none rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400 dark:focus:bg-slate-950"
               />
 
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
