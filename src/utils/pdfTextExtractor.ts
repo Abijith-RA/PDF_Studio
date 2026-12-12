@@ -4,6 +4,17 @@ import type { DetectedTextItem } from '../types/pdf';
 import { clampNormalizedRect } from './pdfValidation';
 import { pdfjsLib } from './pdfWorker';
 
+interface RawTextBox {
+  text: string;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  baseY: number;
+  fontHeightPx: number;
+  isHorizontal: boolean;
+}
+
 function isTextItem(item: TextItem | TextMarkedContent): item is TextItem {
   return 'str' in item && 'transform' in item;
 }
@@ -40,7 +51,6 @@ function sampleBackgroundHex(
     const b = pixel[2];
     const a = pixel[3];
 
-    // Default to white if transparent or likely hitting dark glyph/border pixels
     if (a < 128 || r + g + b < 240) {
       return '#ffffff';
     }
@@ -51,9 +61,69 @@ function sampleBackgroundHex(
   }
 }
 
+function canMergeHorizontalRuns(prev: RawTextBox, next: RawTextBox): boolean {
+  if (!prev.isHorizontal || !next.isHorizontal) {
+    return false;
+  }
+
+  const avgHeight = (prev.fontHeightPx + next.fontHeightPx) / 2;
+  const baselineDiff = Math.abs(prev.baseY - next.baseY);
+  const heightDiff = Math.abs(prev.fontHeightPx - next.fontHeightPx);
+
+  if (baselineDiff > Math.max(3.5, avgHeight * 0.35)) {
+    return false;
+  }
+  if (heightDiff > Math.max(3.5, avgHeight * 0.35)) {
+    return false;
+  }
+
+  const horizontalGap = next.minX - prev.maxX;
+  return horizontalGap >= -avgHeight * 0.4 && horizontalGap <= avgHeight * 1.4;
+}
+
+function mergeHorizontalRunsIntoLines(runs: RawTextBox[]): RawTextBox[] {
+  if (runs.length <= 1) {
+    return runs;
+  }
+
+  // Sort horizontal runs into approximate visual line buckets then left-to-right,
+  // preserving separation between distinct columns via gap check below.
+  const sorted = [...runs].sort((a, b) => {
+    const yTol = Math.max(3, Math.min(a.fontHeightPx, b.fontHeightPx) * 0.35);
+    if (Math.abs(a.baseY - b.baseY) > yTol) {
+      return a.baseY - b.baseY;
+    }
+    return a.minX - b.minX;
+  });
+
+  const merged: RawTextBox[] = [];
+  for (const run of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && canMergeHorizontalRuns(last, run)) {
+      const gap = run.minX - last.maxX;
+      const needsSpace =
+        gap > last.fontHeightPx * 0.18 &&
+        !last.text.endsWith(' ') &&
+        !run.text.startsWith(' ');
+
+      last.text = `${last.text}${needsSpace ? ' ' : ''}${run.text}`;
+      last.minX = Math.min(last.minX, run.minX);
+      last.maxX = Math.max(last.maxX, run.maxX);
+      last.minY = Math.min(last.minY, run.minY);
+      last.maxY = Math.max(last.maxY, run.maxY);
+      last.fontHeightPx = Math.max(last.fontHeightPx, run.fontHeightPx);
+    } else {
+      merged.push({ ...run });
+    }
+  }
+
+  return merged;
+}
+
 /**
- * Extracts clickable existing PDF text runs using pdfjs-dist `getTextContent()`,
- * computing normalized bounding boxes, font size ratios, and sampled background hex colors.
+ * Extracts clickable existing PDF text lines using pdfjs-dist `getTextContent()`,
+ * merging adjacent same-baseline fragments into editable lines while preserving
+ * separate columns, computing normalized boxes, font ratios, and background hex colors.
  */
 export async function extractPageTextItems(
   page: PDFPageProxy,
@@ -65,20 +135,16 @@ export async function extractPageTextItems(
   }
 
   const textContent = await page.getTextContent();
-  const detected: DetectedTextItem[] = [];
+  const rawBoxes: RawTextBox[] = [];
 
-  textContent.items.forEach((rawItem, itemIndex) => {
-    if (!isTextItem(rawItem)) {
-      return;
-    }
-
-    if (rawItem.str.trim().length === 0) {
-      return;
+  for (const rawItem of textContent.items) {
+    if (!isTextItem(rawItem) || rawItem.str.trim().length === 0) {
+      continue;
     }
 
     const rawTransform = rawItem.transform as number[];
     if (!Array.isArray(rawTransform) || rawTransform.length < 6) {
-      return;
+      continue;
     }
 
     const tx = pdfjsLib.Util.transform(
@@ -121,17 +187,28 @@ export async function extractPageTextItems(
       },
     ];
 
-    const minX = Math.min(...corners.map((c) => c.x));
-    const maxX = Math.max(...corners.map((c) => c.x));
-    const minY = Math.min(...corners.map((c) => c.y));
-    const maxY = Math.max(...corners.map((c) => c.y));
+    rawBoxes.push({
+      text: rawItem.str,
+      minX: Math.min(...corners.map((c) => c.x)),
+      maxX: Math.max(...corners.map((c) => c.x)),
+      minY: Math.min(...corners.map((c) => c.y)),
+      maxY: Math.max(...corners.map((c) => c.y)),
+      baseY,
+      fontHeightPx,
+      isHorizontal: Math.abs(ay) < 0.08 && ax > 0.9,
+    });
+  }
 
-    const boxWidth = Math.max(4, maxX - minX);
-    const boxHeight = Math.max(6, maxY - minY);
+  const groupedLines = mergeHorizontalRunsIntoLines(rawBoxes);
+  const detected: DetectedTextItem[] = [];
+
+  groupedLines.forEach((line, lineIndex) => {
+    const boxWidth = Math.max(4, line.maxX - line.minX);
+    const boxHeight = Math.max(6, line.maxY - line.minY);
 
     const rect = clampNormalizedRect({
-      xRatio: minX / viewport.width,
-      yRatio: minY / viewport.height,
+      xRatio: line.minX / viewport.width,
+      yRatio: line.minY / viewport.height,
       wRatio: boxWidth / viewport.width,
       hRatio: boxHeight / viewport.height,
     });
@@ -142,16 +219,19 @@ export async function extractPageTextItems(
 
     const sampledBgHex = sampleBackgroundHex(
       canvasCtx,
-      minX,
-      minY,
+      line.minX,
+      line.minY,
       viewport.width,
     );
 
     detected.push({
-      id: `p${page.pageNumber}-item-${itemIndex}`,
-      originalText: rawItem.str,
+      id: `p${page.pageNumber}-line-${lineIndex}`,
+      originalText: line.text.trim(),
       rect,
-      fontSizeRatio: Math.min(0.25, Math.max(0.005, fontHeightPx / viewport.height)),
+      fontSizeRatio: Math.min(
+        0.25,
+        Math.max(0.005, line.fontHeightPx / viewport.height),
+      ),
       sampledBgHex,
     });
   });

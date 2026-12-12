@@ -623,8 +623,11 @@ export function App() {
         event.preventDefault();
         if (selectedOverlay.kind === 'text') {
           handleDeleteTextOverlay(selectedOverlay.id);
-        } else {
+        } else if (selectedOverlay.kind === 'redact') {
           handleDeleteRedaction(selectedOverlay.id);
+        } else {
+          handleResetEditedText(selectedOverlay.id);
+          setSelectedOverlay(null);
         }
       }
     };
@@ -634,6 +637,7 @@ export function App() {
   }, [
     handleDeleteRedaction,
     handleDeleteTextOverlay,
+    handleResetEditedText,
     pdfDoc,
     redo,
     selectedOverlay,

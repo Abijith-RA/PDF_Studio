@@ -68,18 +68,25 @@ interface DrawRedactState {
   currentY: number;
 }
 
+type DragAction = 'move' | 'nw' | 'ne' | 'se' | 'sw';
+
 interface DragOverlayState {
-  kind: 'text' | 'redact';
+  kind: 'text' | 'redact' | 'edited-text';
+  action: DragAction;
   id: string;
   startClientX: number;
   startClientY: number;
   originXRatio: number;
   originYRatio: number;
+  originWRatio: number;
+  originHRatio: number;
   currentXRatio: number;
   currentYRatio: number;
-  wRatio: number;
-  hRatio: number;
+  currentWRatio: number;
+  currentHRatio: number;
 }
+
+const MIN_REDACT_RATIO = 0.01;
 
 interface EditTextDraft {
   pageId: string;
@@ -294,19 +301,56 @@ export function EditorCanvas({
       const dx = (event.clientX - curr.startClientX) / rect.width;
       const dy = (event.clientY - curr.startClientY) / rect.height;
 
-      const nextX =
-        curr.kind === 'text'
-          ? Math.min(0.96, Math.max(0, curr.originXRatio + dx))
-          : Math.min(1 - curr.wRatio, Math.max(0, curr.originXRatio + dx));
-      const nextY =
-        curr.kind === 'text'
-          ? Math.min(0.96, Math.max(0, curr.originYRatio + dy))
-          : Math.min(1 - curr.hRatio, Math.max(0, curr.originYRatio + dy));
+      let nextX = curr.originXRatio;
+      let nextY = curr.originYRatio;
+      let nextW = curr.originWRatio;
+      let nextH = curr.originHRatio;
+
+      if (curr.action === 'move') {
+        if (curr.kind === 'text' || curr.kind === 'edited-text') {
+          nextX = Math.min(0.96, Math.max(0, curr.originXRatio + dx));
+          nextY = Math.min(0.96, Math.max(0, curr.originYRatio + dy));
+        } else {
+          nextX = Math.min(1 - curr.originWRatio, Math.max(0, curr.originXRatio + dx));
+          nextY = Math.min(1 - curr.originHRatio, Math.max(0, curr.originYRatio + dy));
+        }
+      } else {
+        let left = curr.originXRatio;
+        let top = curr.originYRatio;
+        let right = curr.originXRatio + curr.originWRatio;
+        let bottom = curr.originYRatio + curr.originHRatio;
+
+        if (curr.action.includes('w')) {
+          left = Math.min(right - MIN_REDACT_RATIO, Math.max(0, curr.originXRatio + dx));
+        }
+        if (curr.action.includes('e')) {
+          right = Math.max(
+            left + MIN_REDACT_RATIO,
+            Math.min(1, curr.originXRatio + curr.originWRatio + dx),
+          );
+        }
+        if (curr.action.includes('n')) {
+          top = Math.min(bottom - MIN_REDACT_RATIO, Math.max(0, curr.originYRatio + dy));
+        }
+        if (curr.action.includes('s')) {
+          bottom = Math.max(
+            top + MIN_REDACT_RATIO,
+            Math.min(1, curr.originYRatio + curr.originHRatio + dy),
+          );
+        }
+
+        nextX = left;
+        nextY = top;
+        nextW = right - left;
+        nextH = bottom - top;
+      }
 
       const nextState: DragOverlayState = {
         ...curr,
         currentXRatio: nextX,
         currentYRatio: nextY,
+        currentWRatio: nextW,
+        currentHRatio: nextH,
       };
       dragOverlayRef.current = nextState;
       setDragOverlay(nextState);
@@ -323,7 +367,9 @@ export function EditorCanvas({
 
       const moved =
         Math.abs(curr.currentXRatio - curr.originXRatio) > 0.0005 ||
-        Math.abs(curr.currentYRatio - curr.originYRatio) > 0.0005;
+        Math.abs(curr.currentYRatio - curr.originYRatio) > 0.0005 ||
+        Math.abs(curr.currentWRatio - curr.originWRatio) > 0.0005 ||
+        Math.abs(curr.currentHRatio - curr.originHRatio) > 0.0005;
 
       if (moved) {
         if (curr.kind === 'text') {
@@ -331,14 +377,23 @@ export function EditorCanvas({
             xRatio: curr.currentXRatio,
             yRatio: curr.currentYRatio,
           });
-        } else {
-          onUpdateRedaction(curr.id, {
-            rect: {
+        } else if (curr.kind === 'edited-text') {
+          const existing = pageState.editedTexts.find((item) => item.id === curr.id);
+          if (existing) {
+            onUpsertEditedText({
+              ...existing,
               xRatio: curr.currentXRatio,
               yRatio: curr.currentYRatio,
-              wRatio: curr.wRatio,
-              hRatio: curr.hRatio,
-            },
+            });
+          }
+        } else {
+          onUpdateRedaction(curr.id, {
+            rect: clampNormalizedRect({
+              xRatio: curr.currentXRatio,
+              yRatio: curr.currentYRatio,
+              wRatio: curr.currentWRatio,
+              hRatio: curr.currentHRatio,
+            }),
           });
         }
       }
@@ -350,7 +405,13 @@ export function EditorCanvas({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
     };
-  }, [isDraggingOverlay, onUpdateTextOverlay, onUpdateRedaction]);
+  }, [
+    isDraggingOverlay,
+    onUpdateTextOverlay,
+    onUpdateRedaction,
+    onUpsertEditedText,
+    pageState.editedTexts,
+  ]);
 
   // Handle drawing new whiteout / redaction rectangle
   useEffect(() => {
@@ -610,6 +671,11 @@ export function EditorCanvas({
       ? pageState.redactions.find((r) => r.id === selectedOverlay.id) ?? null
       : null;
 
+  const selectedEditedText =
+    selectedOverlay?.kind === 'edited-text'
+      ? pageState.editedTexts.find((e) => e.id === selectedOverlay.id) ?? null
+      : null;
+
   const stageCursorClass =
     isSamplingBg || toolMode === 'redact' || toolMode === 'crop'
       ? 'cursor-crosshair-tool'
@@ -653,7 +719,8 @@ export function EditorCanvas({
         toolMode === 'text' ||
         toolMode === 'redact' ||
         selectedText !== null ||
-        selectedRedaction !== null) && (
+        selectedRedaction !== null ||
+        selectedEditedText !== null) && (
         <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-white px-4 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
           {selectedText ? (
             <>
@@ -780,6 +847,43 @@ export function EditorCanvas({
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Delete
+              </button>
+            </>
+          ) : selectedEditedText ? (
+            <>
+              <div className="flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
+                <TextCursorInput className="h-3.5 w-3.5" />
+                <span className="font-medium">Replacement Text Selected</span>
+              </div>
+              <span className="max-w-xs truncate text-slate-500 dark:text-slate-400">
+                &ldquo;{selectedEditedText.newText}&rdquo;
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const detected = detectedTextItems.find(
+                    (d) => d.id === selectedEditedText.id,
+                  );
+                  onChangeToolMode('edit-text');
+                  onSelectOverlay(null);
+                  if (detected) {
+                    openDetectedTextEditor(detected);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 font-medium text-blue-700 transition hover:bg-blue-100 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300"
+              >
+                Edit Content
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onResetEditedText(selectedEditedText.id);
+                  onSelectOverlay(null);
+                }}
+                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Restore Original
               </button>
             </>
           ) : toolMode === 'edit-text' ? (
@@ -912,6 +1016,18 @@ export function EditorCanvas({
           {pageState.editedTexts.map((edited) => {
             const isActiveDraftTarget =
               activeEditDraft?.detectedId === edited.id;
+            const isSelected =
+              selectedOverlay?.kind === 'edited-text' &&
+              selectedOverlay.id === edited.id;
+            const isDraggingThis =
+              dragOverlay?.kind === 'edited-text' &&
+              dragOverlay.id === edited.id;
+            const textLeftRatio = isDraggingThis
+              ? dragOverlay.currentXRatio
+              : edited.xRatio;
+            const textTopRatio = isDraggingThis
+              ? dragOverlay.currentYRatio
+              : edited.yRatio;
 
             return (
               <div key={`patch-${edited.id}`}>
@@ -934,19 +1050,50 @@ export function EditorCanvas({
                   ].join(' ')}
                 />
 
-                {/* Replacement Text */}
+                {/* Replacement Text (draggable in Select/View mode) */}
                 {!edited.isDeleted && edited.newText.trim().length > 0 && (
                   <div
+                    onPointerDown={(e) => {
+                      if (toolMode !== 'view') {
+                        return;
+                      }
+                      e.stopPropagation();
+                      onSelectOverlay({ kind: 'edited-text', id: edited.id });
+                      const initialDrag: DragOverlayState = {
+                        kind: 'edited-text',
+                        action: 'move',
+                        id: edited.id,
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        originXRatio: edited.xRatio,
+                        originYRatio: edited.yRatio,
+                        originWRatio: 0,
+                        originHRatio: 0,
+                        currentXRatio: edited.xRatio,
+                        currentYRatio: edited.yRatio,
+                        currentWRatio: 0,
+                        currentHRatio: 0,
+                      };
+                      dragOverlayRef.current = initialDrag;
+                      setDragOverlay(initialDrag);
+                    }}
                     style={{
-                      left: `${edited.xRatio * 100}%`,
-                      top: `${edited.yRatio * 100}%`,
+                      left: `${textLeftRatio * 100}%`,
+                      top: `${textTopRatio * 100}%`,
                       fontSize: `${edited.fontSizeRatio * canvasDims.height}px`,
                       lineHeight: 1.1,
                       color: edited.color,
                       fontWeight: edited.isBold ? 700 : 400,
                       fontFamily: 'Helvetica, Arial, sans-serif',
                     }}
-                    className="pointer-events-none absolute z-[6] select-none whitespace-pre"
+                    className={[
+                      'absolute z-[6] select-none whitespace-pre rounded px-0.5',
+                      toolMode === 'view'
+                        ? isSelected
+                          ? 'cursor-move-item bg-blue-500/10 ring-2 ring-blue-600'
+                          : 'cursor-move-item hover:ring-1 hover:ring-blue-500/70'
+                        : 'pointer-events-none',
+                    ].join(' ')}
                   >
                     {edited.newText}
                   </div>
@@ -1040,36 +1187,56 @@ export function EditorCanvas({
               dragOverlay?.kind === 'redact' && dragOverlay.id === box.id;
             const leftRatio = isDraggingThis ? dragOverlay.currentXRatio : box.rect.xRatio;
             const topRatio = isDraggingThis ? dragOverlay.currentYRatio : box.rect.yRatio;
+            const widthRatio = isDraggingThis ? dragOverlay.currentWRatio : box.rect.wRatio;
+            const heightRatio = isDraggingThis ? dragOverlay.currentHRatio : box.rect.hRatio;
+
+            const startRedactDrag = (
+              action: DragAction,
+              e: PointerEvent<HTMLDivElement>,
+            ): void => {
+              if (toolMode === 'crop' || toolMode === 'edit-text') {
+                return;
+              }
+              e.stopPropagation();
+              onSelectOverlay({ kind: 'redact', id: box.id });
+              const initialDrag: DragOverlayState = {
+                kind: 'redact',
+                action,
+                id: box.id,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                originXRatio: box.rect.xRatio,
+                originYRatio: box.rect.yRatio,
+                originWRatio: box.rect.wRatio,
+                originHRatio: box.rect.hRatio,
+                currentXRatio: box.rect.xRatio,
+                currentYRatio: box.rect.yRatio,
+                currentWRatio: box.rect.wRatio,
+                currentHRatio: box.rect.hRatio,
+              };
+              dragOverlayRef.current = initialDrag;
+              setDragOverlay(initialDrag);
+            };
+
+            const resizeHandles: Array<{
+              action: Exclude<DragAction, 'move'>;
+              className: string;
+            }> = [
+              { action: 'nw', className: '-top-1.5 -left-1.5 cursor-nwse-resize' },
+              { action: 'ne', className: '-top-1.5 -right-1.5 cursor-nesw-resize' },
+              { action: 'se', className: '-bottom-1.5 -right-1.5 cursor-nwse-resize' },
+              { action: 'sw', className: '-bottom-1.5 -left-1.5 cursor-nesw-resize' },
+            ];
 
             return (
               <div
                 key={box.id}
-                onPointerDown={(e) => {
-                  if (toolMode === 'crop' || toolMode === 'edit-text') {
-                    return;
-                  }
-                  e.stopPropagation();
-                  onSelectOverlay({ kind: 'redact', id: box.id });
-                  const initialDrag: DragOverlayState = {
-                    kind: 'redact',
-                    id: box.id,
-                    startClientX: e.clientX,
-                    startClientY: e.clientY,
-                    originXRatio: box.rect.xRatio,
-                    originYRatio: box.rect.yRatio,
-                    currentXRatio: box.rect.xRatio,
-                    currentYRatio: box.rect.yRatio,
-                    wRatio: box.rect.wRatio,
-                    hRatio: box.rect.hRatio,
-                  };
-                  dragOverlayRef.current = initialDrag;
-                  setDragOverlay(initialDrag);
-                }}
+                onPointerDown={(e) => startRedactDrag('move', e)}
                 style={{
                   left: `${leftRatio * 100}%`,
                   top: `${topRatio * 100}%`,
-                  width: `${box.rect.wRatio * 100}%`,
-                  height: `${box.rect.hRatio * 100}%`,
+                  width: `${widthRatio * 100}%`,
+                  height: `${heightRatio * 100}%`,
                   backgroundColor: box.color,
                 }}
                 className={[
@@ -1078,7 +1245,18 @@ export function EditorCanvas({
                     ? 'ring-2 ring-blue-600 ring-offset-1'
                     : 'ring-1 ring-slate-400/50 hover:ring-blue-500',
                 ].join(' ')}
-              />
+              >
+                {isSelected &&
+                  toolMode !== 'crop' &&
+                  toolMode !== 'edit-text' &&
+                  resizeHandles.map((handle) => (
+                    <div
+                      key={handle.action}
+                      onPointerDown={(e) => startRedactDrag(handle.action, e)}
+                      className={`absolute h-2.5 w-2.5 rounded-sm border border-white bg-blue-600 shadow ${handle.className}`}
+                    />
+                  ))}
+              </div>
             );
           })}
 
@@ -1116,15 +1294,18 @@ export function EditorCanvas({
                   onSelectOverlay({ kind: 'text', id: overlay.id });
                   const initialDrag: DragOverlayState = {
                     kind: 'text',
+                    action: 'move',
                     id: overlay.id,
                     startClientX: e.clientX,
                     startClientY: e.clientY,
                     originXRatio: overlay.xRatio,
                     originYRatio: overlay.yRatio,
+                    originWRatio: 0,
+                    originHRatio: 0,
                     currentXRatio: overlay.xRatio,
                     currentYRatio: overlay.yRatio,
-                    wRatio: 0,
-                    hRatio: 0,
+                    currentWRatio: 0,
+                    currentHRatio: 0,
                   };
                   dragOverlayRef.current = initialDrag;
                   setDragOverlay(initialDrag);
