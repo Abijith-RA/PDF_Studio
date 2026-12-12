@@ -1,0 +1,276 @@
+import {
+  PDFDocument,
+  StandardFonts,
+  degrees,
+  rgb,
+  type PDFFont,
+  type PDFPage,
+} from 'pdf-lib';
+import type { NormalizedRect, PageState } from '../types/pdf';
+import { sanitizeFilename, sanitizeWinAnsiText } from './pdfValidation';
+
+interface PdfBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function normalizeRotationAngle(angle: number): 0 | 90 | 180 | 270 {
+  const normalized = ((Math.round(angle / 90) * 90) % 360 + 360) % 360;
+  if (normalized === 90 || normalized === 180 || normalized === 270) {
+    return normalized;
+  }
+  return 0;
+}
+
+function parseHexColor(hex: string): ReturnType<typeof rgb> {
+  const sanitized = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(sanitized)) {
+    const r = Number.parseInt(sanitized.slice(0, 2), 16) / 255;
+    const g = Number.parseInt(sanitized.slice(2, 4), 16) / 255;
+    const b = Number.parseInt(sanitized.slice(4, 6), 16) / 255;
+    return rgb(r, g, b);
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(sanitized)) {
+    const r = Number.parseInt(sanitized[0] + sanitized[0], 16) / 255;
+    const g = Number.parseInt(sanitized[1] + sanitized[1], 16) / 255;
+    const b = Number.parseInt(sanitized[2] + sanitized[2], 16) / 255;
+    return rgb(r, g, b);
+  }
+  return rgb(0, 0, 0);
+}
+
+/**
+ * Converts a normalized point (nx, ny) in the visual displayed top-left coordinate
+ * system (at `totalRotation`) into unrotated PDF user-space coordinates over `box`.
+ */
+function screenNormToPdfPoint(
+  nx: number,
+  ny: number,
+  box: PdfBox,
+  totalRotation: 0 | 90 | 180 | 270,
+): { x: number; y: number } {
+  switch (totalRotation) {
+    case 0:
+      return {
+        x: box.x + nx * box.width,
+        y: box.y + (1 - ny) * box.height,
+      };
+    case 90:
+      return {
+        x: box.x + ny * box.width,
+        y: box.y + nx * box.height,
+      };
+    case 180:
+      return {
+        x: box.x + (1 - nx) * box.width,
+        y: box.y + ny * box.height,
+      };
+    case 270:
+      return {
+        x: box.x + (1 - ny) * box.width,
+        y: box.y + (1 - nx) * box.height,
+      };
+  }
+}
+
+/**
+ * Converts a normalized top-left rectangle in visual screen space into an
+ * axis-aligned PDF point rectangle in unrotated PDF user space.
+ */
+function screenNormRectToPdfRect(
+  rect: NormalizedRect,
+  box: PdfBox,
+  totalRotation: 0 | 90 | 180 | 270,
+): PdfBox {
+  const p1 = screenNormToPdfPoint(rect.xRatio, rect.yRatio, box, totalRotation);
+  const p2 = screenNormToPdfPoint(
+    rect.xRatio + rect.wRatio,
+    rect.yRatio + rect.hRatio,
+    box,
+    totalRotation,
+  );
+
+  const minX = Math.min(p1.x, p2.x);
+  const minY = Math.min(p1.y, p2.y);
+  const maxX = Math.max(p1.x, p2.x);
+  const maxY = Math.max(p1.y, p2.y);
+
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+  };
+}
+
+function getDisplayedPageDimensions(
+  box: PdfBox,
+  totalRotation: 0 | 90 | 180 | 270,
+): { width: number; height: number } {
+  if (totalRotation === 90 || totalRotation === 270) {
+    return { width: box.height, height: box.width };
+  }
+  return { width: box.width, height: box.height };
+}
+
+function applyPageEdits(
+  copiedPage: PDFPage,
+  pageState: PageState,
+  regularFont: PDFFont,
+  boldFont: PDFFont,
+): void {
+  const baseBox = copiedPage.getCropBox() ?? copiedPage.getMediaBox();
+  const existingRotation = normalizeRotationAngle(copiedPage.getRotation().angle);
+  const totalRotation = normalizeRotationAngle(existingRotation + pageState.rotation);
+
+  copiedPage.setRotation(degrees(totalRotation));
+
+  // 1. Draw redaction / whiteout rectangles before text overlays
+  for (const redaction of pageState.redactions) {
+    const pdfRect = screenNormRectToPdfRect(redaction.rect, baseBox, totalRotation);
+    copiedPage.drawRectangle({
+      x: pdfRect.x,
+      y: pdfRect.y,
+      width: pdfRect.width,
+      height: pdfRect.height,
+      color: parseHexColor(redaction.color),
+      borderWidth: 0,
+    });
+  }
+
+  // 2. Draw text overlays using WinAnsi-safe strings and rotation-aware baseline
+  const displayDims = getDisplayedPageDimensions(baseBox, totalRotation);
+
+  for (const overlay of pageState.texts) {
+    const safeText = sanitizeWinAnsiText(overlay.text);
+    if (!safeText.trim()) {
+      continue;
+    }
+
+    const font = overlay.isBold ? boldFont : regularFont;
+    const fontSize = Math.max(6, Math.min(144, overlay.fontSize));
+    const baselineOffsetNorm = (fontSize * 0.85) / Math.max(1, displayDims.height);
+    const lines = safeText.split('\n');
+    const lineHeightNorm = (fontSize * 1.2) / Math.max(1, displayDims.height);
+
+    lines.forEach((line, lineIndex) => {
+      if (!line) {
+        return;
+      }
+      const ny = Math.min(
+        1,
+        Math.max(0, overlay.yRatio + baselineOffsetNorm + lineIndex * lineHeightNorm),
+      );
+      const origin = screenNormToPdfPoint(overlay.xRatio, ny, baseBox, totalRotation);
+
+      copiedPage.drawText(line, {
+        x: origin.x,
+        y: origin.y,
+        size: fontSize,
+        font,
+        color: parseHexColor(overlay.color),
+        rotate: degrees(totalRotation),
+      });
+    });
+  }
+
+  // 3. Apply crop box last in the same baseBox coordinate space
+  if (pageState.crop) {
+    const cropRect = screenNormRectToPdfRect(pageState.crop, baseBox, totalRotation);
+    copiedPage.setCropBox(cropRect.x, cropRect.y, cropRect.width, cropRect.height);
+  }
+}
+
+async function buildDocumentFromPageStates(
+  originalBytes: ArrayBuffer,
+  targetPages: PageState[],
+): Promise<Uint8Array> {
+  if (targetPages.length === 0) {
+    throw new Error('Cannot export an empty PDF with zero pages.');
+  }
+
+  const srcDoc = await PDFDocument.load(originalBytes, {
+    ignoreEncryption: false,
+    updateMetadata: false,
+  });
+  const outDoc = await PDFDocument.create({ updateMetadata: false });
+
+  const regularFont = await outDoc.embedFont(StandardFonts.Helvetica);
+  const boldFont = await outDoc.embedFont(StandardFonts.HelveticaBold);
+
+  const sourceIndices = targetPages.map((page) => page.originalIndex);
+  const copiedPages = await outDoc.copyPages(srcDoc, sourceIndices);
+
+  copiedPages.forEach((copiedPage, idx) => {
+    const state = targetPages[idx];
+    applyPageEdits(copiedPage, state, regularFont, boldFont);
+    outDoc.addPage(copiedPage);
+  });
+
+  // Strip identifying producer/creator metadata for privacy
+  outDoc.setProducer('');
+  outDoc.setCreator('');
+  outDoc.setTitle('');
+  outDoc.setAuthor('');
+  outDoc.setSubject('');
+
+  return outDoc.save();
+}
+
+/**
+ * Exports all active pages in their current order with rotations, crops,
+ * redactions, and text overlays flattened into a clean PDF byte array.
+ */
+export async function exportEditedPdf(
+  originalBytes: ArrayBuffer,
+  pages: PageState[],
+): Promise<Uint8Array> {
+  return buildDocumentFromPageStates(originalBytes, pages);
+}
+
+/**
+ * Extracts a selected subset of pages (by 0-based indices into `pages`) into a
+ * standalone PDF document, preserving their edits.
+ */
+export async function extractPagesPdf(
+  originalBytes: ArrayBuffer,
+  pages: PageState[],
+  selectedIndices: number[],
+): Promise<Uint8Array> {
+  const uniqueSorted = Array.from(new Set(selectedIndices))
+    .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < pages.length)
+    .sort((a, b) => a - b);
+
+  if (uniqueSorted.length === 0) {
+    throw new Error('No valid pages were selected for extraction.');
+  }
+
+  const subset = uniqueSorted.map((idx) => pages[idx]);
+  return buildDocumentFromPageStates(originalBytes, subset);
+}
+
+/**
+ * Triggers a client-side file download from a Uint8Array and immediately revokes
+ * the temporary Blob URL inside a finally block to avoid memory leaks.
+ */
+export function triggerSecureDownload(bytes: Uint8Array, filename: string): void {
+  const safeName = sanitizeFilename(filename);
+  const blob = new Blob([bytes.slice()], { type: 'application/pdf' });
+  const objectUrl = URL.createObjectURL(blob);
+
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = safeName;
+  link.rel = 'noopener noreferrer';
+  link.style.display = 'none';
+
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    document.body.removeChild(link);
+    URL.revokeObjectURL(objectUrl);
+  }
+}
