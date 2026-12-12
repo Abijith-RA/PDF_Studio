@@ -229,7 +229,6 @@ export function App() {
           setActivePageIndex(restored.activePageIndex);
           setZoom(restored.zoom);
           setOutputFilename(restored.outputFilename);
-          pushToast('info', 'Restored your PDF session after reload.');
         } catch {
           for (const d of Object.values(restoredDocs)) {
             void destroyPdfDocument(d);
@@ -251,7 +250,7 @@ export function App() {
       cancelled = true;
       lockHandle.release();
     };
-  }, [destroyAllPdfDocs, pushToast, resetHistory]);
+  }, [destroyAllPdfDocs, resetHistory]);
 
   const loadPdfSource = useCallback(
     async (
