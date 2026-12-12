@@ -12,8 +12,10 @@ import { ThumbnailSidebar } from './components/ThumbnailSidebar';
 import { Toolbar } from './components/Toolbar';
 import { UploadDropzone } from './components/UploadDropzone';
 import { useHistory } from './hooks/useHistory';
+import { useTheme } from './hooks/useTheme';
 import type {
   DocumentSnapshot,
+  EditedTextItem,
   EditorToolMode,
   NormalizedRect,
   PageState,
@@ -72,6 +74,7 @@ async function renderPageThumbnail(
 }
 
 export function App() {
+  const { themeMode, resolvedTheme, cycleTheme } = useTheme();
   const [masterBytes, setMasterBytes] = useState<ArrayBuffer | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
@@ -197,6 +200,7 @@ export function App() {
             crop: null,
             texts: [],
             redactions: [],
+            editedTexts: [],
             thumbnailUrl,
           });
         }
@@ -318,6 +322,15 @@ export function App() {
               ...r,
               rect: rotateNormalizedRectCW(r.rect),
             })),
+            editedTexts: page.editedTexts.map((et) => {
+              const rotatedOrigin = rotateNormalizedPointCW(et.xRatio, et.yRatio);
+              return {
+                ...et,
+                originalRect: rotateNormalizedRectCW(et.originalRect),
+                xRatio: rotatedOrigin.xRatio,
+                yRatio: rotatedOrigin.yRatio,
+              };
+            }),
           };
         }),
       );
@@ -428,6 +441,31 @@ export function App() {
       setSelectedOverlay((curr) =>
         curr?.kind === 'redact' && curr.id === id ? null : curr,
       );
+    },
+    [updateActivePage],
+  );
+
+  const handleUpsertEditedText = useCallback(
+    (item: EditedTextItem) => {
+      updateActivePage((page) => {
+        const exists = page.editedTexts.some((et) => et.id === item.id);
+        return {
+          ...page,
+          editedTexts: exists
+            ? page.editedTexts.map((et) => (et.id === item.id ? item : et))
+            : [...page.editedTexts, item],
+        };
+      });
+    },
+    [updateActivePage],
+  );
+
+  const handleResetEditedText = useCallback(
+    (id: string) => {
+      updateActivePage((page) => ({
+        ...page,
+        editedTexts: page.editedTexts.filter((et) => et.id !== id),
+      }));
     },
     [updateActivePage],
   );
@@ -609,9 +647,12 @@ export function App() {
           onFileSelected={(file) => void handleFileSelected(file)}
           isLoading={isLoadingFile}
           errorMessage={uploadError}
+          themeMode={themeMode}
+          resolvedTheme={resolvedTheme}
+          onCycleTheme={cycleTheme}
         />
       ) : (
-        <div className="flex h-screen flex-col overflow-hidden bg-slate-950 text-slate-100">
+        <div className="flex h-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
           <Toolbar
             toolMode={toolMode}
             onChangeToolMode={setToolMode}
@@ -633,6 +674,9 @@ export function App() {
             }
             onExport={() => void handleExport()}
             isExporting={isExporting}
+            themeMode={themeMode}
+            resolvedTheme={resolvedTheme}
+            onCycleTheme={cycleTheme}
           />
 
           <div className="flex flex-1 overflow-hidden">
@@ -656,6 +700,7 @@ export function App() {
               pageState={activePage}
               zoom={zoom}
               toolMode={toolMode}
+              onChangeToolMode={setToolMode}
               selectedOverlay={selectedOverlay}
               onSelectOverlay={setSelectedOverlay}
               onAddTextOverlay={handleAddTextOverlay}
@@ -664,6 +709,8 @@ export function App() {
               onAddRedaction={handleAddRedaction}
               onUpdateRedaction={handleUpdateRedaction}
               onDeleteRedaction={handleDeleteRedaction}
+              onUpsertEditedText={handleUpsertEditedText}
+              onResetEditedText={handleResetEditedText}
               onApplyCropCurrent={handleApplyCropCurrent}
               onApplyCropAll={handleApplyCropAll}
               onResetCrop={handleResetCrop}
@@ -693,27 +740,27 @@ export function App() {
             <div
               key={toast.id}
               className={[
-                'flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-xl backdrop-blur',
+                'flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-lg backdrop-blur',
                 toast.type === 'success'
-                  ? 'border-emerald-500/40 bg-slate-900/95 text-emerald-200'
+                  ? 'border-emerald-200 bg-white/95 text-emerald-900 dark:border-emerald-500/40 dark:bg-slate-900/95 dark:text-emerald-200'
                   : toast.type === 'error'
-                    ? 'border-rose-500/40 bg-slate-900/95 text-rose-200'
-                    : 'border-indigo-500/40 bg-slate-900/95 text-indigo-200',
+                    ? 'border-rose-200 bg-white/95 text-rose-900 dark:border-rose-500/40 dark:bg-slate-900/95 dark:text-rose-200'
+                    : 'border-blue-200 bg-white/95 text-slate-800 dark:border-blue-500/40 dark:bg-slate-900/95 dark:text-blue-200',
               ].join(' ')}
             >
               {toast.type === 'success' ? (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
               ) : toast.type === 'error' ? (
-                <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
               ) : (
-                <Info className="h-4 w-4 shrink-0 text-indigo-400" />
+                <Info className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
               )}
               <span className="flex-1">{toast.message}</span>
               <button
                 type="button"
                 onClick={() => dismissToast(toast.id)}
                 aria-label="Dismiss notification"
-                className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

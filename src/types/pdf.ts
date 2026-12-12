@@ -21,6 +21,27 @@ export interface RedactionBox {
   color: string;
 }
 
+export interface DetectedTextItem {
+  id: string;
+  originalText: string;
+  rect: NormalizedRect;
+  fontSizeRatio: number;
+  sampledBgHex: string;
+}
+
+export interface EditedTextItem {
+  id: string;
+  originalRect: NormalizedRect;
+  newText: string;
+  isDeleted: boolean;
+  xRatio: number;
+  yRatio: number;
+  fontSizeRatio: number;
+  color: string;
+  bgColor: string;
+  isBold: boolean;
+}
+
 export interface PageState {
   id: string;
   originalIndex: number;
@@ -28,16 +49,18 @@ export interface PageState {
   crop: NormalizedRect | null;
   texts: TextOverlay[];
   redactions: RedactionBox[];
+  editedTexts: EditedTextItem[];
   thumbnailUrl: string;
 }
 
 export type DocumentSnapshot = PageState[];
 
-export type EditorToolMode = 'view' | 'crop' | 'text' | 'redact';
+export type EditorToolMode = 'view' | 'edit-text' | 'crop' | 'text' | 'redact';
 
 export type SelectedOverlayRef =
   | { kind: 'text'; id: string }
   | { kind: 'redact'; id: string }
+  | { kind: 'edited-text'; id: string }
   | null;
 
 export interface ToastMessage {

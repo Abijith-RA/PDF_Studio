@@ -227,15 +227,15 @@ export function CropOverlay({
     >
       {/* Shaded exterior strips */}
       <div
-        className="pointer-events-none absolute inset-x-0 top-0 bg-slate-950/60"
+        className="pointer-events-none absolute inset-x-0 top-0 bg-slate-900/45 dark:bg-slate-950/60"
         style={{ height: `${draftCrop.yRatio * 100}%` }}
       />
       <div
-        className="pointer-events-none absolute inset-x-0 bottom-0 bg-slate-950/60"
+        className="pointer-events-none absolute inset-x-0 bottom-0 bg-slate-900/45 dark:bg-slate-950/60"
         style={{ height: `${(1 - draftCrop.yRatio - draftCrop.hRatio) * 100}%` }}
       />
       <div
-        className="pointer-events-none absolute left-0 bg-slate-950/60"
+        className="pointer-events-none absolute left-0 bg-slate-900/45 dark:bg-slate-950/60"
         style={{
           top: `${draftCrop.yRatio * 100}%`,
           height: `${draftCrop.hRatio * 100}%`,
@@ -243,7 +243,7 @@ export function CropOverlay({
         }}
       />
       <div
-        className="pointer-events-none absolute right-0 bg-slate-950/60"
+        className="pointer-events-none absolute right-0 bg-slate-900/45 dark:bg-slate-950/60"
         style={{
           top: `${draftCrop.yRatio * 100}%`,
           height: `${draftCrop.hRatio * 100}%`,
@@ -260,23 +260,23 @@ export function CropOverlay({
           width: `${draftCrop.wRatio * 100}%`,
           height: `${draftCrop.hRatio * 100}%`,
         }}
-        className="cursor-move-item absolute border-2 border-cyan-400 shadow-[0_0_0_1px_rgba(15,23,42,0.8)]"
+        className="cursor-move-item absolute border-2 border-blue-600 shadow-[0_0_0_1px_rgba(255,255,255,0.85)] dark:border-blue-400 dark:shadow-[0_0_0_1px_rgba(15,23,42,0.85)]"
       >
         {/* Rule-of-thirds guides */}
         <div className="pointer-events-none absolute inset-0 grid grid-cols-3 grid-rows-3">
-          <div className="border-r border-b border-cyan-300/25" />
-          <div className="border-r border-b border-cyan-300/25" />
-          <div className="border-b border-cyan-300/25" />
-          <div className="border-r border-b border-cyan-300/25" />
-          <div className="border-r border-b border-cyan-300/25" />
-          <div className="border-b border-cyan-300/25" />
-          <div className="border-r border-cyan-300/25" />
-          <div className="border-r border-cyan-300/25" />
+          <div className="border-r border-b border-blue-500/30 dark:border-blue-300/30" />
+          <div className="border-r border-b border-blue-500/30 dark:border-blue-300/30" />
+          <div className="border-b border-blue-500/30 dark:border-blue-300/30" />
+          <div className="border-r border-b border-blue-500/30 dark:border-blue-300/30" />
+          <div className="border-r border-b border-blue-500/30 dark:border-blue-300/30" />
+          <div className="border-b border-blue-500/30 dark:border-blue-300/30" />
+          <div className="border-r border-blue-500/30 dark:border-blue-300/30" />
+          <div className="border-r border-blue-500/30 dark:border-blue-300/30" />
           <div />
         </div>
 
         {/* Live Dimensions Pill */}
-        <div className="pointer-events-none absolute -top-7 left-0 whitespace-nowrap rounded-md bg-slate-900/95 px-2 py-0.5 text-[11px] font-medium text-cyan-200 ring-1 ring-cyan-500/40">
+        <div className="pointer-events-none absolute -top-7 left-0 whitespace-nowrap rounded-md border border-blue-200 bg-white/95 px-2 py-0.5 text-[11px] font-medium text-blue-700 shadow-sm dark:border-blue-500/40 dark:bg-slate-900/95 dark:text-blue-200">
           {cropWidthPx}×{cropHeightPx}px • {cropWidthPt}×{cropHeightPt}pt ({pctW}% ×{' '}
           {pctH}%)
         </div>
@@ -289,7 +289,7 @@ export function CropOverlay({
             aria-label={`Resize ${h.label}`}
             aria-valuenow={pctW}
             onPointerDown={(e) => startHandleDrag(h.kind, e)}
-            className={`absolute h-3 w-3 rounded-sm border border-slate-900 bg-cyan-400 shadow ${h.className}`}
+            className={`absolute h-3 w-3 rounded-sm border border-white bg-blue-600 shadow-sm dark:border-slate-900 dark:bg-blue-400 ${h.className}`}
           />
         ))}
       </div>
@@ -297,15 +297,15 @@ export function CropOverlay({
       {/* Floating Crop Action Bar */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="fixed bottom-5 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-slate-700 bg-slate-900/95 px-3.5 py-2 shadow-2xl backdrop-blur"
+        className="fixed bottom-5 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white/95 px-3.5 py-2 shadow-xl backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:shadow-2xl"
       >
-        <span className="mr-1 text-xs font-medium text-slate-300">
+        <span className="mr-1 text-xs font-medium text-slate-600 dark:text-slate-300">
           Crop ({pctW}% × {pctH}%)
         </span>
         <button
           type="button"
           onClick={() => onApplyCurrent(draftCrop)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-cyan-500"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-blue-700"
         >
           <Check className="h-3.5 w-3.5" />
           Apply to Current Page
@@ -313,7 +313,7 @@ export function CropOverlay({
         <button
           type="button"
           onClick={() => onApplyAll(draftCrop)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-indigo-500"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-2xs transition hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500"
         >
           <Layers className="h-3.5 w-3.5" />
           Apply to All Pages
@@ -321,7 +321,7 @@ export function CropOverlay({
         <button
           type="button"
           onClick={onResetCrop}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
         >
           <RotateCcw className="h-3.5 w-3.5" />
           Reset Crop

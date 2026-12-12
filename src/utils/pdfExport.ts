@@ -115,6 +115,54 @@ function getDisplayedPageDimensions(
   return { width: box.width, height: box.height };
 }
 
+const PATCH_BLEED_PT = 1.5;
+
+function drawNormalizedText(
+  copiedPage: PDFPage,
+  rawText: string,
+  xRatio: number,
+  yRatio: number,
+  fontSizePt: number,
+  colorHex: string,
+  isBold: boolean,
+  regularFont: PDFFont,
+  boldFont: PDFFont,
+  baseBox: PdfBox,
+  displayHeightPt: number,
+  totalRotation: 0 | 90 | 180 | 270,
+): void {
+  const safeText = sanitizeWinAnsiText(rawText);
+  if (!safeText.trim()) {
+    return;
+  }
+
+  const font = isBold ? boldFont : regularFont;
+  const fontSize = Math.max(6, Math.min(144, fontSizePt));
+  const baselineOffsetNorm = (fontSize * 0.85) / Math.max(1, displayHeightPt);
+  const lines = safeText.split('\n');
+  const lineHeightNorm = (fontSize * 1.2) / Math.max(1, displayHeightPt);
+
+  lines.forEach((line, lineIndex) => {
+    if (!line) {
+      return;
+    }
+    const ny = Math.min(
+      1,
+      Math.max(0, yRatio + baselineOffsetNorm + lineIndex * lineHeightNorm),
+    );
+    const origin = screenNormToPdfPoint(xRatio, ny, baseBox, totalRotation);
+
+    copiedPage.drawText(line, {
+      x: origin.x,
+      y: origin.y,
+      size: fontSize,
+      font,
+      color: parseHexColor(colorHex),
+      rotate: degrees(totalRotation),
+    });
+  });
+}
+
 function applyPageEdits(
   copiedPage: PDFPage,
   pageState: PageState,
@@ -127,7 +175,44 @@ function applyPageEdits(
 
   copiedPage.setRotation(degrees(totalRotation));
 
-  // 1. Draw redaction / whiteout rectangles before text overlays
+  const displayDims = getDisplayedPageDimensions(baseBox, totalRotation);
+
+  // 1. Original Text Background Patches (drawn first so neighboring patches never cover replacement text)
+  for (const edited of pageState.editedTexts) {
+    const pdfRect = screenNormRectToPdfRect(edited.originalRect, baseBox, totalRotation);
+    copiedPage.drawRectangle({
+      x: pdfRect.x - PATCH_BLEED_PT,
+      y: pdfRect.y - PATCH_BLEED_PT,
+      width: pdfRect.width + PATCH_BLEED_PT * 2,
+      height: pdfRect.height + PATCH_BLEED_PT * 2,
+      color: parseHexColor(edited.bgColor),
+      borderWidth: 0,
+    });
+  }
+
+  // 2. Replacement Text for modified original PDF text blocks
+  for (const edited of pageState.editedTexts) {
+    if (edited.isDeleted || edited.newText.trim().length === 0) {
+      continue;
+    }
+    const fontSizePt = edited.fontSizeRatio * displayDims.height;
+    drawNormalizedText(
+      copiedPage,
+      edited.newText,
+      edited.xRatio,
+      edited.yRatio,
+      fontSizePt,
+      edited.color,
+      edited.isBold,
+      regularFont,
+      boldFont,
+      baseBox,
+      displayDims.height,
+      totalRotation,
+    );
+  }
+
+  // 3. User Redaction / Whiteout Boxes
   for (const redaction of pageState.redactions) {
     const pdfRect = screenNormRectToPdfRect(redaction.rect, baseBox, totalRotation);
     copiedPage.drawRectangle({
@@ -140,43 +225,25 @@ function applyPageEdits(
     });
   }
 
-  // 2. Draw text overlays using WinAnsi-safe strings and rotation-aware baseline
-  const displayDims = getDisplayedPageDimensions(baseBox, totalRotation);
-
+  // 4. New Added Text Overlays
   for (const overlay of pageState.texts) {
-    const safeText = sanitizeWinAnsiText(overlay.text);
-    if (!safeText.trim()) {
-      continue;
-    }
-
-    const font = overlay.isBold ? boldFont : regularFont;
-    const fontSize = Math.max(6, Math.min(144, overlay.fontSize));
-    const baselineOffsetNorm = (fontSize * 0.85) / Math.max(1, displayDims.height);
-    const lines = safeText.split('\n');
-    const lineHeightNorm = (fontSize * 1.2) / Math.max(1, displayDims.height);
-
-    lines.forEach((line, lineIndex) => {
-      if (!line) {
-        return;
-      }
-      const ny = Math.min(
-        1,
-        Math.max(0, overlay.yRatio + baselineOffsetNorm + lineIndex * lineHeightNorm),
-      );
-      const origin = screenNormToPdfPoint(overlay.xRatio, ny, baseBox, totalRotation);
-
-      copiedPage.drawText(line, {
-        x: origin.x,
-        y: origin.y,
-        size: fontSize,
-        font,
-        color: parseHexColor(overlay.color),
-        rotate: degrees(totalRotation),
-      });
-    });
+    drawNormalizedText(
+      copiedPage,
+      overlay.text,
+      overlay.xRatio,
+      overlay.yRatio,
+      overlay.fontSize,
+      overlay.color,
+      Boolean(overlay.isBold),
+      regularFont,
+      boldFont,
+      baseBox,
+      displayDims.height,
+      totalRotation,
+    );
   }
 
-  // 3. Apply crop box last in the same baseBox coordinate space
+  // 5. Page CropBox
   if (pageState.crop) {
     const cropRect = screenNormRectToPdfRect(pageState.crop, baseBox, totalRotation);
     copiedPage.setCropBox(cropRect.x, cropRect.y, cropRect.width, cropRect.height);

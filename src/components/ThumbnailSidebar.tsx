@@ -30,14 +30,14 @@ export function ThumbnailSidebar({
   return (
     <aside
       aria-label="Page thumbnails"
-      className="flex h-full w-64 shrink-0 flex-col border-r border-slate-800 bg-slate-900/90"
+      className="flex h-full w-64 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
     >
-      <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2.5">
+      <div className="flex items-center justify-between border-b border-slate-200 px-3 py-2.5 dark:border-slate-800">
         <div>
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-700 dark:text-slate-300">
             Pages ({pages.length})
           </h2>
-          <p className="text-[11px] text-slate-500">
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
             {selectedCount > 0 ? `${selectedCount} checked for extract` : 'Select to edit'}
           </p>
         </div>
@@ -45,7 +45,7 @@ export function ThumbnailSidebar({
           <button
             type="button"
             onClick={onOpenExtractModal}
-            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600/90 px-2 py-1 text-[11px] font-medium text-white transition hover:bg-indigo-500"
+            className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2 py-1 text-[11px] font-medium text-white shadow-2xs transition hover:bg-blue-700"
             title="Extract or cut checked pages"
           >
             <Scissors className="h-3 w-3" />
@@ -58,7 +58,8 @@ export function ThumbnailSidebar({
         {pages.map((page, index) => {
           const isActive = index === activePageIndex;
           const isChecked = selectedForExtract.has(index);
-          const editCount = page.texts.length + page.redactions.length;
+          const editCount =
+            page.texts.length + page.redactions.length + page.editedTexts.length;
 
           return (
             <div
@@ -66,18 +67,18 @@ export function ThumbnailSidebar({
               className={[
                 'group rounded-xl border p-2 transition',
                 isActive
-                  ? 'border-indigo-500 bg-indigo-500/10 shadow-md shadow-indigo-500/10'
-                  : 'border-slate-800 bg-slate-950/60 hover:border-slate-700',
+                  ? 'border-blue-600 bg-blue-50/60 ring-2 ring-blue-600 shadow-sm dark:border-blue-500 dark:bg-blue-950/50 dark:ring-blue-500'
+                  : 'border-slate-200 bg-slate-50/70 hover:border-slate-300 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-slate-700',
               ].join(' ')}
             >
               <div className="mb-1.5 flex items-center justify-between gap-2">
-                <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-300">
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
                   <input
                     type="checkbox"
                     checked={isChecked}
                     onChange={() => onToggleExtractSelect(index)}
                     aria-label={`Select page ${index + 1} for extraction`}
-                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500 focus:ring-indigo-400"
+                    className="h-3.5 w-3.5 rounded border-slate-300 bg-white text-blue-600 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-900 dark:text-blue-500"
                   />
                   <span>Page {index + 1}</span>
                 </label>
@@ -86,7 +87,7 @@ export function ThumbnailSidebar({
                   {page.crop && (
                     <span
                       title="Page cropped"
-                      className="rounded bg-cyan-500/20 px-1 py-0.5 text-[10px] font-medium text-cyan-300"
+                      className="rounded bg-blue-100 px-1 py-0.5 text-[10px] font-medium text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
                     >
                       <Crop className="inline h-2.5 w-2.5" />
                     </span>
@@ -94,13 +95,13 @@ export function ThumbnailSidebar({
                   {editCount > 0 && (
                     <span
                       title={`${editCount} overlay edit(s)`}
-                      className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                      className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300"
                     >
                       {editCount}
                     </span>
                   )}
                   {page.rotation !== 0 && (
-                    <span className="rounded bg-slate-800 px-1 py-0.5 text-[10px] text-slate-300">
+                    <span className="rounded bg-slate-200 px-1 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                       {page.rotation}°
                     </span>
                   )}
@@ -110,7 +111,7 @@ export function ThumbnailSidebar({
               <button
                 type="button"
                 onClick={() => onSelectPage(index)}
-                className="relative flex w-full items-center justify-center overflow-hidden rounded-lg bg-slate-900 p-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                className="relative flex w-full items-center justify-center overflow-hidden rounded-lg bg-slate-100 p-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-900"
               >
                 {page.thumbnailUrl ? (
                   <img
@@ -119,25 +120,25 @@ export function ThumbnailSidebar({
                     style={{
                       transform: `rotate(${page.rotation}deg)`,
                     }}
-                    className="max-h-36 w-auto rounded bg-white object-contain shadow transition-transform duration-150"
+                    className="max-h-36 w-auto rounded bg-white object-contain shadow-sm ring-1 ring-slate-200/80 transition-transform duration-150 dark:ring-slate-700"
                     draggable={false}
                   />
                 ) : (
-                  <div className="flex h-32 w-24 items-center justify-center rounded bg-slate-800 text-xs text-slate-400">
+                  <div className="flex h-32 w-24 items-center justify-center rounded bg-slate-200 text-xs text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                     Rendering...
                   </div>
                 )}
               </button>
 
               <div className="mt-2 flex items-center justify-between gap-1">
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-0.5">
                   <button
                     type="button"
                     onClick={() => onMovePage(index, 'up')}
                     disabled={index === 0}
                     title="Move page up"
                     aria-label={`Move page ${index + 1} up`}
-                    className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
+                    className="rounded-md p-1 text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
                   >
                     <ArrowUp className="h-3.5 w-3.5" />
                   </button>
@@ -147,19 +148,19 @@ export function ThumbnailSidebar({
                     disabled={index === pages.length - 1}
                     title="Move page down"
                     aria-label={`Move page ${index + 1} down`}
-                    className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
+                    className="rounded-md p-1 text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
                   >
                     <ArrowDown className="h-3.5 w-3.5" />
                   </button>
                 </div>
 
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-0.5">
                   <button
                     type="button"
                     onClick={() => onRotatePage(index)}
                     title="Rotate 90° clockwise"
                     aria-label={`Rotate page ${index + 1} clockwise`}
-                    className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+                    className="rounded-md p-1 text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
                   >
                     <RotateCw className="h-3.5 w-3.5" />
                   </button>
@@ -173,7 +174,7 @@ export function ThumbnailSidebar({
                         : 'Cannot delete the only remaining page'
                     }
                     aria-label={`Delete page ${index + 1}`}
-                    className="rounded-md p-1 text-slate-400 transition hover:bg-rose-500/20 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-30"
+                    className="rounded-md p-1 text-slate-500 transition hover:bg-rose-100 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-30 dark:text-slate-400 dark:hover:bg-rose-500/20 dark:hover:text-rose-300"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>

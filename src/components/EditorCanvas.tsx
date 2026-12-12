@@ -9,8 +9,24 @@ import {
   type PDFDocumentProxy,
   type RenderTask,
 } from 'pdfjs-dist';
-import { Bold, Eraser, Loader2, Trash2, Type } from 'lucide-react';
+import {
+  Bold,
+  Check,
+  Eraser,
+  Info,
+  Loader2,
+  Minus,
+  Pipette,
+  Plus,
+  RotateCcw,
+  TextCursorInput,
+  Trash2,
+  Type,
+  X,
+} from 'lucide-react';
 import type {
+  DetectedTextItem,
+  EditedTextItem,
   EditorToolMode,
   NormalizedRect,
   PageState,
@@ -18,6 +34,7 @@ import type {
   SelectedOverlayRef,
   TextOverlay,
 } from '../types/pdf';
+import { extractPageTextItems } from '../utils/pdfTextExtractor';
 import { clampNormalizedRect } from '../utils/pdfValidation';
 import { CropOverlay } from './CropOverlay';
 
@@ -26,6 +43,7 @@ interface EditorCanvasProps {
   pageState: PageState;
   zoom: number;
   toolMode: EditorToolMode;
+  onChangeToolMode: (mode: EditorToolMode) => void;
   selectedOverlay: SelectedOverlayRef;
   onSelectOverlay: (ref: SelectedOverlayRef) => void;
   onAddTextOverlay: (overlay: TextOverlay) => void;
@@ -34,6 +52,8 @@ interface EditorCanvasProps {
   onAddRedaction: (box: RedactionBox) => void;
   onUpdateRedaction: (id: string, patch: Partial<RedactionBox>) => void;
   onDeleteRedaction: (id: string) => void;
+  onUpsertEditedText: (item: EditedTextItem) => void;
+  onResetEditedText: (id: string) => void;
   onApplyCropCurrent: (crop: NormalizedRect) => void;
   onApplyCropAll: (crop: NormalizedRect) => void;
   onResetCrop: () => void;
@@ -61,11 +81,33 @@ interface DragOverlayState {
   hRatio: number;
 }
 
+interface EditTextDraft {
+  pageId: string;
+  detectedId: string;
+  originalText: string;
+  originalRect: NormalizedRect;
+  xRatio: number;
+  yRatio: number;
+  newText: string;
+  fontSizePt: number;
+  color: string;
+  bgColor: string;
+  isBold: boolean;
+  hasExistingEdit: boolean;
+}
+
+function toHexByte(value: number): string {
+  return Math.max(0, Math.min(255, Math.round(value)))
+    .toString(16)
+    .padStart(2, '0');
+}
+
 export function EditorCanvas({
   pdfDoc,
   pageState,
   zoom,
   toolMode,
+  onChangeToolMode,
   selectedOverlay,
   onSelectOverlay,
   onAddTextOverlay,
@@ -74,6 +116,8 @@ export function EditorCanvas({
   onAddRedaction,
   onUpdateRedaction,
   onDeleteRedaction,
+  onUpsertEditedText,
+  onResetEditedText,
   onApplyCropCurrent,
   onApplyCropAll,
   onResetCrop,
@@ -89,6 +133,11 @@ export function EditorCanvas({
   const [canvasDims, setCanvasDims] = useState({ width: 612, height: 792 });
   const [pageBaseDims, setPageBaseDims] = useState({ widthPt: 612, heightPt: 792 });
 
+  const [detectedTextItems, setDetectedTextItems] = useState<DetectedTextItem[]>([]);
+  const [extractedForKey, setExtractedForKey] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<EditTextDraft | null>(null);
+  const [isSamplingBg, setIsSamplingBg] = useState(false);
+
   const [defaultTextSize, setDefaultTextSize] = useState(16);
   const [defaultTextColor, setDefaultTextColor] = useState('#111827');
   const [defaultRedactColor, setDefaultRedactColor] = useState<'#ffffff' | '#000000'>('#ffffff');
@@ -100,6 +149,15 @@ export function EditorCanvas({
   const [dragOverlay, setDragOverlay] = useState<DragOverlayState | null>(null);
   const dragOverlayRef = useRef<DragOverlayState | null>(null);
   const isDraggingOverlay = dragOverlay !== null;
+
+  const renderKey = `${pageState.originalIndex}-${pageState.rotation}-${zoom}`;
+  const hasExtractedCurrentRender = extractedForKey === renderKey;
+  const activeEditDraft =
+    toolMode === 'edit-text' &&
+    editDraft !== null &&
+    editDraft.pageId === pageState.id
+      ? editDraft
+      : null;
 
   // Measure scroll viewport width for "Fit Width"
   useEffect(() => {
@@ -120,7 +178,7 @@ export function EditorCanvas({
     return () => observer.disconnect();
   }, [onViewportWidthChange]);
 
-  // Render active PDF page onto high-DPI canvas, canceling stale tasks
+  // Render active PDF page onto high-DPI canvas and extract PDF text runs
   useEffect(() => {
     let isCancelled = false;
 
@@ -169,8 +227,19 @@ export function EditorCanvas({
         renderTaskRef.current = renderTask;
 
         await renderTask.promise;
+        if (isCancelled) {
+          return;
+        }
+
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const extracted = ctx
+          ? await extractPageTextItems(pdfPage, viewport, ctx)
+          : [];
+
         if (!isCancelled) {
           renderTaskRef.current = null;
+          setDetectedTextItems(extracted);
+          setExtractedForKey(renderKey);
           setIsRendering(false);
         }
       } catch (err: unknown) {
@@ -196,7 +265,14 @@ export function EditorCanvas({
         renderTaskRef.current = null;
       }
     };
-  }, [pdfDoc, pageState.originalIndex, pageState.rotation, zoom, onPageDimensionsChange]);
+  }, [
+    pdfDoc,
+    pageState.originalIndex,
+    pageState.rotation,
+    zoom,
+    renderKey,
+    onPageDimensionsChange,
+  ]);
 
   // Handle dragging existing text or redaction overlays (commit once on pointerup)
   useEffect(() => {
@@ -333,8 +409,143 @@ export function EditorCanvas({
     };
   }, [isDrawingRedact, defaultRedactColor, onAddRedaction, onSelectOverlay]);
 
+  const sampleCanvasPixelHex = (clientX: number, clientY: number): string | null => {
+    const canvas = canvasRef.current;
+    const stage = stageRef.current;
+    if (!canvas || !stage) {
+      return null;
+    }
+
+    const bounds = stage.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      return null;
+    }
+
+    const normX = Math.min(1, Math.max(0, (clientX - bounds.left) / bounds.width));
+    const normY = Math.min(1, Math.max(0, (clientY - bounds.top) / bounds.height));
+    const px = Math.min(canvas.width - 1, Math.max(0, Math.round(normX * canvas.width)));
+    const py = Math.min(canvas.height - 1, Math.max(0, Math.round(normY * canvas.height)));
+
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      return null;
+    }
+
+    try {
+      const pixel = ctx.getImageData(px, py, 1, 1).data;
+      return `#${toHexByte(pixel[0])}${toHexByte(pixel[1])}${toHexByte(pixel[2])}`;
+    } catch {
+      return null;
+    }
+  };
+
+  const openDetectedTextEditor = (item: DetectedTextItem): void => {
+    const existing = pageState.editedTexts.find((e) => e.id === item.id);
+    const defaultFontPt = Math.max(
+      6,
+      Math.min(144, Math.round(item.fontSizeRatio * pageBaseDims.heightPt)),
+    );
+
+    setIsSamplingBg(false);
+    setEditDraft({
+      pageId: pageState.id,
+      detectedId: item.id,
+      originalText: item.originalText,
+      originalRect: existing?.originalRect ?? item.rect,
+      xRatio: existing?.xRatio ?? item.rect.xRatio,
+      yRatio: existing?.yRatio ?? item.rect.yRatio,
+      newText: existing ? existing.newText : item.originalText,
+      fontSizePt: existing
+        ? Math.max(
+            6,
+            Math.min(144, Math.round(existing.fontSizeRatio * pageBaseDims.heightPt)),
+          )
+        : defaultFontPt,
+      color: existing?.color ?? '#000000',
+      bgColor: existing?.bgColor ?? item.sampledBgHex,
+      isBold: existing?.isBold ?? false,
+      hasExistingEdit: Boolean(existing),
+    });
+  };
+
+  const handleApplyEditDraft = (): void => {
+    if (!activeEditDraft) {
+      return;
+    }
+
+    const trimmed = activeEditDraft.newText;
+    const isDeleted = trimmed.trim().length === 0;
+    const fontSizeRatio = Math.max(
+      0.005,
+      Math.min(0.25, activeEditDraft.fontSizePt / Math.max(1, pageBaseDims.heightPt)),
+    );
+
+    onUpsertEditedText({
+      id: activeEditDraft.detectedId,
+      originalRect: activeEditDraft.originalRect,
+      newText: trimmed,
+      isDeleted,
+      xRatio: activeEditDraft.xRatio,
+      yRatio: activeEditDraft.yRatio,
+      fontSizeRatio,
+      color: activeEditDraft.color,
+      bgColor: activeEditDraft.bgColor,
+      isBold: activeEditDraft.isBold,
+    });
+
+    setEditDraft(null);
+    setIsSamplingBg(false);
+  };
+
+  const handleDeleteOriginalText = (): void => {
+    if (!activeEditDraft) {
+      return;
+    }
+
+    const fontSizeRatio = Math.max(
+      0.005,
+      Math.min(0.25, activeEditDraft.fontSizePt / Math.max(1, pageBaseDims.heightPt)),
+    );
+
+    onUpsertEditedText({
+      id: activeEditDraft.detectedId,
+      originalRect: activeEditDraft.originalRect,
+      newText: '',
+      isDeleted: true,
+      xRatio: activeEditDraft.xRatio,
+      yRatio: activeEditDraft.yRatio,
+      fontSizeRatio,
+      color: activeEditDraft.color,
+      bgColor: activeEditDraft.bgColor,
+      isBold: activeEditDraft.isBold,
+    });
+
+    setEditDraft(null);
+    setIsSamplingBg(false);
+  };
+
+  const handleResetDraftToOriginal = (): void => {
+    if (!activeEditDraft) {
+      return;
+    }
+    onResetEditedText(activeEditDraft.detectedId);
+    setEditDraft(null);
+    setIsSamplingBg(false);
+  };
+
   const handleStagePointerDown = (event: PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0 || toolMode === 'crop') {
+      return;
+    }
+
+    if (toolMode === 'edit-text' && isSamplingBg && activeEditDraft) {
+      event.preventDefault();
+      event.stopPropagation();
+      const sampled = sampleCanvasPixelHex(event.clientX, event.clientY);
+      if (sampled) {
+        setEditDraft((prev) => (prev ? { ...prev, bgColor: sampled } : null));
+      }
+      setIsSamplingBg(false);
       return;
     }
 
@@ -352,6 +563,12 @@ export function EditorCanvas({
 
     if (toolMode === 'view') {
       onSelectOverlay(null);
+      return;
+    }
+
+    if (toolMode === 'edit-text') {
+      setEditDraft(null);
+      setIsSamplingBg(false);
       return;
     }
 
@@ -394,10 +611,10 @@ export function EditorCanvas({
       : null;
 
   const stageCursorClass =
-    toolMode === 'text'
-      ? 'cursor-text-tool'
-      : toolMode === 'redact' || toolMode === 'crop'
-        ? 'cursor-crosshair-tool'
+    isSamplingBg || toolMode === 'redact' || toolMode === 'crop'
+      ? 'cursor-crosshair-tool'
+      : toolMode === 'text'
+        ? 'cursor-text-tool'
         : 'cursor-default';
 
   const previewRedactRect: NormalizedRect | null = drawRedact
@@ -409,19 +626,40 @@ export function EditorCanvas({
       })
     : null;
 
+  const editedTextMap = new Map(
+    pageState.editedTexts.map((edited) => [edited.id, edited]),
+  );
+
+  const showScannedNotice =
+    toolMode === 'edit-text' &&
+    !isRendering &&
+    hasExtractedCurrentRender &&
+    detectedTextItems.length === 0;
+
+  // Popover placement relative to clicked text block
+  const popoverTopPct = activeEditDraft
+    ? activeEditDraft.originalRect.yRatio > 0.65
+      ? Math.max(4, (activeEditDraft.originalRect.yRatio - 0.32) * 100)
+      : Math.min(82, (activeEditDraft.originalRect.yRatio + activeEditDraft.originalRect.hRatio) * 100 + 1.5)
+    : 0;
+  const popoverLeftPct = activeEditDraft
+    ? Math.min(58, Math.max(2, activeEditDraft.originalRect.xRatio * 100))
+    : 0;
+
   return (
     <div className="relative flex flex-1 flex-col overflow-hidden">
-      {/* Contextual Sub-Toolbar for Text / Whiteout / Selection */}
-      {(toolMode === 'text' ||
+      {/* Contextual Sub-Toolbar */}
+      {(toolMode === 'edit-text' ||
+        toolMode === 'text' ||
         toolMode === 'redact' ||
         selectedText !== null ||
         selectedRedaction !== null) && (
-        <div className="flex flex-wrap items-center gap-3 border-b border-slate-800 bg-slate-900/80 px-4 py-2 text-xs text-slate-200">
+        <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-white px-4 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
           {selectedText ? (
             <>
-              <div className="flex items-center gap-1.5 text-indigo-300">
+              <div className="flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
                 <Type className="h-3.5 w-3.5" />
-                <span className="font-medium">Edit Text</span>
+                <span className="font-medium">Edit Added Text</span>
               </div>
               <input
                 type="text"
@@ -431,10 +669,10 @@ export function EditorCanvas({
                 }
                 aria-label="Overlay text content"
                 placeholder="Enter text..."
-                className="w-48 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white focus:border-indigo-400 focus:outline-none sm:w-64"
+                className="w-48 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400 sm:w-64"
               />
               <label className="flex items-center gap-1.5">
-                <span className="text-slate-400">Size</span>
+                <span className="text-slate-500 dark:text-slate-400">Size</span>
                 <input
                   type="number"
                   min={6}
@@ -448,11 +686,11 @@ export function EditorCanvas({
                       });
                     }
                   }}
-                  className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white focus:border-indigo-400 focus:outline-none"
+                  className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400"
                 />
               </label>
               <label className="flex items-center gap-1.5">
-                <span className="text-slate-400">Color</span>
+                <span className="text-slate-500 dark:text-slate-400">Color</span>
                 <input
                   type="color"
                   value={selectedText.color}
@@ -460,7 +698,7 @@ export function EditorCanvas({
                     onUpdateTextOverlay(selectedText.id, { color: e.target.value })
                   }
                   aria-label="Text color"
-                  className="h-7 w-8 cursor-pointer rounded border border-slate-700 bg-slate-950 p-0.5"
+                  className="h-7 w-8 cursor-pointer rounded border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-950"
                 />
                 <input
                   type="text"
@@ -469,7 +707,7 @@ export function EditorCanvas({
                     onUpdateTextOverlay(selectedText.id, { color: e.target.value })
                   }
                   aria-label="Text hex color"
-                  className="w-20 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-white focus:border-indigo-400 focus:outline-none"
+                  className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400"
                 />
               </label>
               <button
@@ -482,8 +720,8 @@ export function EditorCanvas({
                 className={[
                   'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 transition',
                   selectedText.isBold
-                    ? 'border-indigo-500 bg-indigo-500/20 text-indigo-200'
-                    : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700',
+                    ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-500/20 dark:text-blue-200'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700',
                 ].join(' ')}
               >
                 <Bold className="h-3.5 w-3.5" />
@@ -492,7 +730,7 @@ export function EditorCanvas({
               <button
                 type="button"
                 onClick={() => onDeleteTextOverlay(selectedText.id)}
-                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-rose-300 transition hover:bg-rose-500/20"
+                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Delete
@@ -500,12 +738,12 @@ export function EditorCanvas({
             </>
           ) : selectedRedaction ? (
             <>
-              <div className="flex items-center gap-1.5 text-amber-300">
+              <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-300">
                 <Eraser className="h-3.5 w-3.5" />
                 <span className="font-medium">Selected Redaction Box</span>
               </div>
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-400">Fill:</span>
+                <span className="text-slate-500 dark:text-slate-400">Fill:</span>
                 <button
                   type="button"
                   onClick={() =>
@@ -514,8 +752,8 @@ export function EditorCanvas({
                   className={[
                     'rounded-md border px-2 py-1 text-xs',
                     selectedRedaction.color.toLowerCase() === '#ffffff'
-                      ? 'border-indigo-400 bg-white text-slate-900 font-medium'
-                      : 'border-slate-700 bg-slate-800 text-slate-300',
+                      ? 'border-blue-600 bg-white font-medium text-slate-900 ring-1 ring-blue-600/30 dark:border-blue-400'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
                   ].join(' ')}
                 >
                   Whiteout
@@ -528,8 +766,8 @@ export function EditorCanvas({
                   className={[
                     'rounded-md border px-2 py-1 text-xs',
                     selectedRedaction.color.toLowerCase() === '#000000'
-                      ? 'border-indigo-400 bg-black text-white font-medium'
-                      : 'border-slate-700 bg-slate-800 text-slate-300',
+                      ? 'border-blue-600 bg-black font-medium text-white ring-1 ring-blue-600/30 dark:border-blue-400'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
                   ].join(' ')}
                 >
                   Black Redact
@@ -538,19 +776,54 @@ export function EditorCanvas({
               <button
                 type="button"
                 onClick={() => onDeleteRedaction(selectedRedaction.id)}
-                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-rose-300 transition hover:bg-rose-500/20"
+                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
               >
                 <Trash2 className="h-3.5 w-3.5" />
                 Delete
               </button>
             </>
+          ) : toolMode === 'edit-text' ? (
+            <>
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-0.5 font-medium text-blue-700 ring-1 ring-blue-200 dark:bg-blue-500/15 dark:text-blue-300 dark:ring-blue-500/30">
+                  <TextCursorInput className="h-3.5 w-3.5" />
+                  Click any existing text on the page to edit or remove it.
+                </span>
+                {hasExtractedCurrentRender && detectedTextItems.length > 0 && (
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {detectedTextItems.length} text block
+                    {detectedTextItems.length === 1 ? '' : 's'} detected
+                    {pageState.editedTexts.length > 0
+                      ? ` • ${pageState.editedTexts.length} edited`
+                      : ''}
+                  </span>
+                )}
+              </div>
+
+              {showScannedNotice && (
+                <div className="ml-auto flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                  <Info className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    Scanned or image-only page detected (no embedded text). Use{' '}
+                    <strong>Whiteout + Add Text</strong> instead.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onChangeToolMode('redact')}
+                    className="rounded bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700"
+                  >
+                    Switch to Whiteout
+                  </button>
+                </div>
+              )}
+            </>
           ) : toolMode === 'text' ? (
             <>
-              <span className="text-indigo-300 font-medium">
+              <span className="font-medium text-blue-700 dark:text-blue-300">
                 Click anywhere on the page to place text
               </span>
               <label className="flex items-center gap-1.5">
-                <span className="text-slate-400">Default Size</span>
+                <span className="text-slate-500 dark:text-slate-400">Default Size</span>
                 <input
                   type="number"
                   min={6}
@@ -562,34 +835,34 @@ export function EditorCanvas({
                       setDefaultTextSize(Math.min(144, Math.max(6, v)));
                     }
                   }}
-                  className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
+                  className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                 />
               </label>
               <label className="flex items-center gap-1.5">
-                <span className="text-slate-400">Default Color</span>
+                <span className="text-slate-500 dark:text-slate-400">Default Color</span>
                 <input
                   type="color"
                   value={defaultTextColor}
                   onChange={(e) => setDefaultTextColor(e.target.value)}
-                  className="h-7 w-8 cursor-pointer rounded border border-slate-700 bg-slate-950 p-0.5"
+                  className="h-7 w-8 cursor-pointer rounded border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-950"
                 />
               </label>
             </>
           ) : (
             <>
-              <span className="text-amber-300 font-medium">
+              <span className="font-medium text-amber-700 dark:text-amber-300">
                 Drag across any area to whiteout or redact
               </span>
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-400">Mode:</span>
+                <span className="text-slate-500 dark:text-slate-400">Mode:</span>
                 <button
                   type="button"
                   onClick={() => setDefaultRedactColor('#ffffff')}
                   className={[
                     'rounded-md border px-2 py-1 text-xs',
                     defaultRedactColor === '#ffffff'
-                      ? 'border-indigo-400 bg-white text-slate-900 font-medium'
-                      : 'border-slate-700 bg-slate-800 text-slate-300',
+                      ? 'border-blue-600 bg-white font-medium text-slate-900 ring-1 ring-blue-600/30 dark:border-blue-400'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
                   ].join(' ')}
                 >
                   Whiteout (#FFFFFF)
@@ -600,8 +873,8 @@ export function EditorCanvas({
                   className={[
                     'rounded-md border px-2 py-1 text-xs',
                     defaultRedactColor === '#000000'
-                      ? 'border-indigo-400 bg-black text-white font-medium'
-                      : 'border-slate-700 bg-slate-800 text-slate-300',
+                      ? 'border-blue-600 bg-black font-medium text-white ring-1 ring-blue-600/30 dark:border-blue-400'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
                   ].join(' ')}
                 >
                   Black Redact (#000000)
@@ -615,7 +888,7 @@ export function EditorCanvas({
       {/* Scrollable Page Workspace */}
       <div
         ref={scrollContainerRef}
-        className="canvas-checkerboard scrollbar-thin flex flex-1 items-start justify-center overflow-auto p-6 sm:p-10"
+        className="canvas-desk scrollbar-thin flex flex-1 items-start justify-center overflow-auto p-6 sm:p-10"
       >
         <div
           ref={stageRef}
@@ -624,32 +897,115 @@ export function EditorCanvas({
             width: `${canvasDims.width}px`,
             height: `${canvasDims.height}px`,
           }}
-          className={`relative shrink-0 overflow-hidden rounded-sm bg-white shadow-2xl ring-1 ring-slate-700/80 ${stageCursorClass}`}
+          className={`relative shrink-0 rounded-sm bg-white shadow-md ring-1 ring-slate-200 dark:shadow-2xl dark:ring-slate-800 ${stageCursorClass}`}
         >
-          <canvas ref={canvasRef} className="block" />
+          <canvas ref={canvasRef} className="block bg-white" />
 
           {isRendering && (
-            <div className="pointer-events-none absolute right-3 top-3 flex items-center gap-1.5 rounded-full bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-200 shadow">
+            <div className="pointer-events-none absolute right-3 top-3 z-30 flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/90 px-2.5 py-1 text-[11px] text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900/85 dark:text-slate-200">
               <Loader2 className="h-3 w-3 animate-spin" />
               Rendering
             </div>
           )}
 
+          {/* 1 & 2. Live Preview of Original Text Background Patches + Replacement Text */}
+          {pageState.editedTexts.map((edited) => {
+            const isActiveDraftTarget =
+              activeEditDraft?.detectedId === edited.id;
+
+            return (
+              <div key={`patch-${edited.id}`}>
+                {/* Background Patch covering old PDF glyphs */}
+                <div
+                  style={{
+                    left: `calc(${edited.originalRect.xRatio * 100}% - 2px)`,
+                    top: `calc(${edited.originalRect.yRatio * 100}% - 2px)`,
+                    width: `calc(${edited.originalRect.wRatio * 100}% + 4px)`,
+                    height: `calc(${edited.originalRect.hRatio * 100}% + 4px)`,
+                    backgroundColor: edited.bgColor,
+                  }}
+                  className={[
+                    'pointer-events-none absolute z-[5]',
+                    toolMode === 'edit-text'
+                      ? isActiveDraftTarget
+                        ? 'ring-2 ring-blue-600'
+                        : 'ring-1 ring-emerald-500/50'
+                      : '',
+                  ].join(' ')}
+                />
+
+                {/* Replacement Text */}
+                {!edited.isDeleted && edited.newText.trim().length > 0 && (
+                  <div
+                    style={{
+                      left: `${edited.xRatio * 100}%`,
+                      top: `${edited.yRatio * 100}%`,
+                      fontSize: `${edited.fontSizeRatio * canvasDims.height}px`,
+                      lineHeight: 1.1,
+                      color: edited.color,
+                      fontWeight: edited.isBold ? 700 : 400,
+                      fontFamily: 'Helvetica, Arial, sans-serif',
+                    }}
+                    className="pointer-events-none absolute z-[6] select-none whitespace-pre"
+                  >
+                    {edited.newText}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Interactive Hitboxes for Detected PDF Text Runs in 'edit-text' Mode */}
+          {toolMode === 'edit-text' &&
+            !isSamplingBg &&
+            detectedTextItems.map((item) => {
+              const isEdited = editedTextMap.has(item.id);
+              const isDraftTarget = activeEditDraft?.detectedId === item.id;
+
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openDetectedTextEditor(item);
+                  }}
+                  title={`Click to edit: "${item.originalText}"`}
+                  aria-label={`Edit PDF text: ${item.originalText}`}
+                  style={{
+                    left: `${item.rect.xRatio * 100}%`,
+                    top: `${item.rect.yRatio * 100}%`,
+                    width: `${item.rect.wRatio * 100}%`,
+                    height: `${item.rect.hRatio * 100}%`,
+                  }}
+                  className={[
+                    'cursor-text-tool absolute z-[8] rounded-[2px] transition-colors focus:outline-none',
+                    isDraftTarget
+                      ? 'bg-blue-500/15 outline-2 outline-blue-600'
+                      : isEdited
+                        ? 'hover:bg-emerald-500/10 hover:outline-1 hover:outline-dashed hover:outline-emerald-600'
+                        : 'hover:bg-blue-500/10 hover:outline-1 hover:outline-dashed hover:outline-blue-500',
+                  ].join(' ')}
+                />
+              );
+            })}
+
           {/* Passive Crop Mask Preview when Crop is applied & not actively editing Crop */}
           {pageState.crop && toolMode !== 'crop' && (
-            <div className="pointer-events-none absolute inset-0 z-10">
+            <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
               <div
-                className="absolute inset-x-0 top-0 bg-slate-950/50"
+                className="absolute inset-x-0 top-0 bg-slate-900/40 dark:bg-slate-950/55"
                 style={{ height: `${pageState.crop.yRatio * 100}%` }}
               />
               <div
-                className="absolute inset-x-0 bottom-0 bg-slate-950/50"
+                className="absolute inset-x-0 bottom-0 bg-slate-900/40 dark:bg-slate-950/55"
                 style={{
                   height: `${(1 - pageState.crop.yRatio - pageState.crop.hRatio) * 100}%`,
                 }}
               />
               <div
-                className="absolute left-0 bg-slate-950/50"
+                className="absolute left-0 bg-slate-900/40 dark:bg-slate-950/55"
                 style={{
                   top: `${pageState.crop.yRatio * 100}%`,
                   height: `${pageState.crop.hRatio * 100}%`,
@@ -657,7 +1013,7 @@ export function EditorCanvas({
                 }}
               />
               <div
-                className="absolute right-0 bg-slate-950/50"
+                className="absolute right-0 bg-slate-900/40 dark:bg-slate-950/55"
                 style={{
                   top: `${pageState.crop.yRatio * 100}%`,
                   height: `${pageState.crop.hRatio * 100}%`,
@@ -665,7 +1021,7 @@ export function EditorCanvas({
                 }}
               />
               <div
-                className="absolute border border-dashed border-cyan-400/90"
+                className="absolute border border-dashed border-blue-600/85 dark:border-blue-400/90"
                 style={{
                   left: `${pageState.crop.xRatio * 100}%`,
                   top: `${pageState.crop.yRatio * 100}%`,
@@ -676,7 +1032,7 @@ export function EditorCanvas({
             </div>
           )}
 
-          {/* Redaction / Whiteout Rectangles */}
+          {/* 3. User Redaction / Whiteout Rectangles */}
           {pageState.redactions.map((box) => {
             const isSelected =
               selectedOverlay?.kind === 'redact' && selectedOverlay.id === box.id;
@@ -689,7 +1045,7 @@ export function EditorCanvas({
               <div
                 key={box.id}
                 onPointerDown={(e) => {
-                  if (toolMode === 'crop') {
+                  if (toolMode === 'crop' || toolMode === 'edit-text') {
                     return;
                   }
                   e.stopPropagation();
@@ -719,8 +1075,8 @@ export function EditorCanvas({
                 className={[
                   'cursor-move-item absolute z-10',
                   isSelected
-                    ? 'ring-2 ring-indigo-500 ring-offset-1'
-                    : 'ring-1 ring-slate-400/50 hover:ring-indigo-400',
+                    ? 'ring-2 ring-blue-600 ring-offset-1'
+                    : 'ring-1 ring-slate-400/50 hover:ring-blue-500',
                 ].join(' ')}
               />
             );
@@ -740,7 +1096,7 @@ export function EditorCanvas({
             />
           )}
 
-          {/* Text Overlays */}
+          {/* 4. New Added Text Overlays */}
           {pageState.texts.map((overlay) => {
             const isSelected =
               selectedOverlay?.kind === 'text' && selectedOverlay.id === overlay.id;
@@ -753,7 +1109,7 @@ export function EditorCanvas({
               <div
                 key={overlay.id}
                 onPointerDown={(e) => {
-                  if (toolMode === 'crop') {
+                  if (toolMode === 'crop' || toolMode === 'edit-text') {
                     return;
                   }
                   e.stopPropagation();
@@ -785,14 +1141,209 @@ export function EditorCanvas({
                 className={[
                   'cursor-move-item absolute z-10 select-none whitespace-pre rounded px-0.5',
                   isSelected
-                    ? 'bg-indigo-500/10 ring-2 ring-indigo-500'
-                    : 'hover:ring-1 hover:ring-indigo-400/70',
+                    ? 'bg-blue-500/10 ring-2 ring-blue-600'
+                    : 'hover:ring-1 hover:ring-blue-500/70',
                 ].join(' ')}
               >
                 {overlay.text || ' '}
               </div>
             );
           })}
+
+          {/* Floating Popover for Inline Existing PDF Text Editing */}
+          {activeEditDraft && (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              style={{
+                top: `${popoverTopPct}%`,
+                left: `${popoverLeftPct}%`,
+              }}
+              className="absolute z-30 w-80 max-w-[92vw] rounded-2xl border border-slate-200 bg-white p-3.5 text-xs text-slate-800 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
+                  <TextCursorInput className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Edit PDF Text</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditDraft(null);
+                    setIsSamplingBg(false);
+                  }}
+                  aria-label="Close text editor"
+                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <textarea
+                rows={2}
+                value={activeEditDraft.newText}
+                onChange={(e) =>
+                  setEditDraft((prev) =>
+                    prev ? { ...prev, newText: e.target.value } : null,
+                  )
+                }
+                aria-label="Replacement text"
+                placeholder="Enter replacement text (or leave empty to delete)..."
+                className="w-full resize-none rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400"
+              />
+
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                {/* Font Size - / + */}
+                <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditDraft((prev) =>
+                        prev
+                          ? { ...prev, fontSizePt: Math.max(6, prev.fontSizePt - 1) }
+                          : null,
+                      )
+                    }
+                    aria-label="Decrease font size"
+                    className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    <Minus className="h-3 w-3" />
+                  </button>
+                  <span className="min-w-[2.5rem] text-center font-medium tabular-nums">
+                    {activeEditDraft.fontSizePt}pt
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditDraft((prev) =>
+                        prev
+                          ? { ...prev, fontSizePt: Math.min(144, prev.fontSizePt + 1) }
+                          : null,
+                      )
+                    }
+                    aria-label="Increase font size"
+                    className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                </div>
+
+                {/* Text Color */}
+                <label
+                  title="Text color"
+                  className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1 dark:border-slate-700 dark:bg-slate-950"
+                >
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Text
+                  </span>
+                  <input
+                    type="color"
+                    value={activeEditDraft.color}
+                    onChange={(e) =>
+                      setEditDraft((prev) =>
+                        prev ? { ...prev, color: e.target.value } : null,
+                      )
+                    }
+                    aria-label="Replacement text color"
+                    className="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
+                  />
+                </label>
+
+                {/* Background Patch Color + Eyedropper */}
+                <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1 dark:border-slate-700 dark:bg-slate-950">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Patch
+                  </span>
+                  <input
+                    type="color"
+                    value={activeEditDraft.bgColor}
+                    onChange={(e) =>
+                      setEditDraft((prev) =>
+                        prev ? { ...prev, bgColor: e.target.value } : null,
+                      )
+                    }
+                    aria-label="Background cover patch color"
+                    className="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setIsSamplingBg((prev) => !prev)}
+                    aria-pressed={isSamplingBg}
+                    title={
+                      isSamplingBg
+                        ? 'Click anywhere on the PDF page to sample background color'
+                        : 'Sample background color from page'
+                    }
+                    className={[
+                      'rounded p-1 transition',
+                      isSamplingBg
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white',
+                    ].join(' ')}
+                  >
+                    <Pipette className="h-3 w-3" />
+                  </button>
+                </div>
+
+                {/* Bold Toggle */}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditDraft((prev) =>
+                      prev ? { ...prev, isBold: !prev.isBold } : null,
+                    )
+                  }
+                  aria-pressed={activeEditDraft.isBold}
+                  title="Toggle Bold"
+                  className={[
+                    'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition',
+                    activeEditDraft.isBold
+                      ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-500/20 dark:text-blue-200'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                  ].join(' ')}
+                >
+                  <Bold className="h-3 w-3" />
+                </button>
+              </div>
+
+              {isSamplingBg && (
+                <p className="mt-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                  Click any background pixel on the page to sample its color...
+                </p>
+              )}
+
+              <div className="mt-3 flex items-center justify-between gap-1.5 border-t border-slate-100 pt-2.5 dark:border-slate-800">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleDeleteOriginalText}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Delete Text
+                  </button>
+                  {activeEditDraft.hasExistingEdit && (
+                    <button
+                      type="button"
+                      onClick={handleResetDraftToOriginal}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Reset
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleApplyEditDraft}
+                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1 text-[11px] font-semibold text-white shadow-2xs transition hover:bg-blue-700"
+                >
+                  <Check className="h-3 w-3" />
+                  Apply
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Interactive 8-handle Crop Overlay */}
           {toolMode === 'crop' && (
