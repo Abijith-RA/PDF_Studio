@@ -2,13 +2,18 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
+  type MouseEvent,
   type PointerEvent,
 } from 'react';
 import {
   RenderingCancelledException,
+  TextLayer,
+  type PageViewport,
   type PDFDocumentProxy,
   type RenderTask,
 } from 'pdfjs-dist';
+import type { TextContent } from 'pdfjs-dist/types/src/display/api';
 import {
   Bold,
   Check,
@@ -63,6 +68,7 @@ interface EditorCanvasProps {
   onUpdateStamp: (id: string, patch: Partial<ImageStamp>) => void;
   onDeleteStamp: (id: string) => void;
   onAddHighlight: (box: HighlightBox) => void;
+  onAddHighlights: (boxes: HighlightBox[]) => void;
   onUpdateHighlight: (id: string, patch: Partial<HighlightBox>) => void;
   onDeleteHighlight: (id: string) => void;
   onAddDrawing: (path: FreehandPath) => void;
@@ -118,6 +124,58 @@ interface EditTextDraft {
   hasExistingEdit: boolean;
 }
 
+interface CachedTextLayerData {
+  key: string;
+  textContent: TextContent;
+  viewport: PageViewport;
+}
+
+function mergeLineRects(
+  rects: Array<{ left: number; top: number; right: number; bottom: number }>,
+): Array<{ left: number; top: number; right: number; bottom: number }> {
+  if (rects.length <= 1) {
+    return rects;
+  }
+
+  const sorted = [...rects].sort((a, b) => {
+    const aH = a.bottom - a.top;
+    const bH = b.bottom - b.top;
+    const tol = Math.max(4, Math.min(aH, bH) * 0.45);
+    if (Math.abs(a.top - b.top) > tol) {
+      return a.top - b.top;
+    }
+    return a.left - b.left;
+  });
+
+  const merged: Array<{ left: number; top: number; right: number; bottom: number }> =
+    [];
+
+  for (const r of sorted) {
+    const last = merged[merged.length - 1];
+    if (!last) {
+      merged.push({ ...r });
+      continue;
+    }
+    const lastH = last.bottom - last.top;
+    const rH = r.bottom - r.top;
+    const sameLine =
+      Math.abs(last.top - r.top) <= Math.max(4, Math.min(lastH, rH) * 0.5) &&
+      Math.abs(lastH - rH) <= Math.max(6, Math.min(lastH, rH) * 0.65);
+    const smallGap = r.left - last.right <= Math.max(14, lastH * 1.2);
+
+    if (sameLine && smallGap) {
+      last.left = Math.min(last.left, r.left);
+      last.top = Math.min(last.top, r.top);
+      last.right = Math.max(last.right, r.right);
+      last.bottom = Math.max(last.bottom, r.bottom);
+    } else {
+      merged.push({ ...r });
+    }
+  }
+
+  return merged;
+}
+
 function toHexByte(value: number): string {
   return Math.max(0, Math.min(255, Math.round(value)))
     .toString(16)
@@ -143,6 +201,7 @@ export function EditorCanvas({
   onUpdateStamp,
   onDeleteStamp,
   onAddHighlight,
+  onAddHighlights,
   onUpdateHighlight,
   onDeleteHighlight,
   onAddDrawing,
@@ -157,6 +216,7 @@ export function EditorCanvas({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
   const renderTaskRef = useRef<RenderTask | null>(null);
 
   const [isRendering, setIsRendering] = useState(false);
@@ -164,6 +224,7 @@ export function EditorCanvas({
   const [pageBaseDims, setPageBaseDims] = useState({ widthPt: 612, heightPt: 792 });
 
   const [detectedTextItems, setDetectedTextItems] = useState<DetectedTextItem[]>([]);
+  const [textLayerData, setTextLayerData] = useState<CachedTextLayerData | null>(null);
   const [extractedForKey, setExtractedForKey] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<EditTextDraft | null>(null);
   const [isSamplingBg, setIsSamplingBg] = useState(false);
@@ -172,6 +233,7 @@ export function EditorCanvas({
   const [defaultTextColor, setDefaultTextColor] = useState('#111827');
   const [defaultRedactColor, setDefaultRedactColor] = useState<'#ffffff' | '#000000'>('#ffffff');
   const [defaultHighlightColor, setDefaultHighlightColor] = useState('#fde047');
+  const [highlightSubMode, setHighlightSubMode] = useState<'text' | 'box'>('text');
   const [defaultPenColor, setDefaultPenColor] = useState('#2563eb');
   const [defaultPenWidthPt, setDefaultPenWidthPt] = useState(3);
 
@@ -290,14 +352,20 @@ export function EditorCanvas({
           return;
         }
 
+        const textContent = await pdfPage.getTextContent();
+        if (isCancelled) {
+          return;
+        }
+
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         const extracted = ctx
-          ? await extractPageTextItems(pdfPage, viewport, ctx)
+          ? await extractPageTextItems(pdfPage, viewport, ctx, textContent)
           : [];
 
         if (!isCancelled) {
           renderTaskRef.current = null;
           setDetectedTextItems(extracted);
+          setTextLayerData({ key: renderKey, textContent, viewport });
           setExtractedForKey(renderKey);
           setIsRendering(false);
         }
@@ -332,6 +400,37 @@ export function EditorCanvas({
     renderKey,
     onPageDimensionsChange,
   ]);
+
+  // Render PDF.js TextLayer when Highlight "Select Text" mode is active
+  const isTextHighlightActive =
+    toolMode === 'highlight' && highlightSubMode === 'text';
+
+  useEffect(() => {
+    const container = textLayerRef.current;
+    if (!container) {
+      return;
+    }
+
+    container.replaceChildren();
+    if (!isTextHighlightActive || !textLayerData || textLayerData.key !== renderKey) {
+      return;
+    }
+
+    const textLayer = new TextLayer({
+      textContentSource: textLayerData.textContent,
+      container,
+      viewport: textLayerData.viewport,
+    });
+
+    void textLayer.render().catch(() => {
+      // Ignore canceled TextLayer render on rapid zoom/page change
+    });
+
+    return () => {
+      textLayer.cancel();
+      container.replaceChildren();
+    };
+  }, [isTextHighlightActive, textLayerData, renderKey]);
 
   // Handle dragging existing text or redaction overlays (commit once on pointerup)
   useEffect(() => {
@@ -790,6 +889,11 @@ export function EditorCanvas({
       return;
     }
 
+    if (toolMode === 'highlight' && highlightSubMode === 'text') {
+      onSelectOverlay(null);
+      return;
+    }
+
     if (toolMode === 'redact' || toolMode === 'highlight') {
       onSelectOverlay(null);
       const initialBox: DrawBoxState = {
@@ -809,6 +913,88 @@ export function EditorCanvas({
       const initialPoints = [{ xRatio: nx, yRatio: ny }];
       activeFreehandRef.current = initialPoints;
       setActiveFreehand(initialPoints);
+    }
+  };
+
+  const handleTextLayerMouseUp = (event: MouseEvent<HTMLDivElement>): void => {
+    if (!isTextHighlightActive) {
+      return;
+    }
+
+    const stage = stageRef.current;
+    if (!stage) {
+      return;
+    }
+    const stageBounds = stage.getBoundingClientRect();
+    if (stageBounds.width <= 0 || stageBounds.height <= 0) {
+      return;
+    }
+
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+      const range = selection.getRangeAt(0);
+      const clientRects = Array.from(range.getClientRects()).filter(
+        (r) =>
+          r.width >= 2 &&
+          r.height >= 4 &&
+          r.right > stageBounds.left &&
+          r.left < stageBounds.right &&
+          r.bottom > stageBounds.top &&
+          r.top < stageBounds.bottom,
+      );
+
+      const stageRelativeRects = clientRects.map((r) => ({
+        left: Math.max(0, r.left - stageBounds.left),
+        top: Math.max(0, r.top - stageBounds.top),
+        right: Math.min(stageBounds.width, r.right - stageBounds.left),
+        bottom: Math.min(stageBounds.height, r.bottom - stageBounds.top),
+      }));
+
+      const merged = mergeLineRects(stageRelativeRects);
+      selection.removeAllRanges();
+
+      const boxes: HighlightBox[] = merged
+        .map((r) => ({
+          id: crypto.randomUUID(),
+          rect: clampNormalizedRect({
+            xRatio: r.left / stageBounds.width,
+            yRatio: r.top / stageBounds.height,
+            wRatio: (r.right - r.left) / stageBounds.width,
+            hRatio: (r.bottom - r.top) / stageBounds.height,
+          }),
+          color: defaultHighlightColor,
+          opacity: 0.35,
+        }))
+        .filter((b) => b.rect.wRatio >= 0.004 && b.rect.hRatio >= 0.004);
+
+      if (boxes.length > 0) {
+        onAddHighlights(boxes);
+        onSelectOverlay({ kind: 'highlight', id: boxes[boxes.length - 1].id });
+      }
+      return;
+    }
+
+    // Single click on a detected PDF text line highlights the whole line
+    selection?.removeAllRanges();
+    const nx = (event.clientX - stageBounds.left) / stageBounds.width;
+    const ny = (event.clientY - stageBounds.top) / stageBounds.height;
+    const hit = detectedTextItems.find(
+      (item) =>
+        nx >= item.rect.xRatio &&
+        nx <= item.rect.xRatio + item.rect.wRatio &&
+        ny >= item.rect.yRatio &&
+        ny <= item.rect.yRatio + item.rect.hRatio,
+    );
+
+    if (hit) {
+      const box: HighlightBox = {
+        id: crypto.randomUUID(),
+        rect: { ...hit.rect },
+        color: defaultHighlightColor,
+        opacity: 0.35,
+      };
+      onAddHighlights([box]);
+      onSelectOverlay({ kind: 'highlight', id: box.id });
     }
   };
 
@@ -846,10 +1032,10 @@ export function EditorCanvas({
     isSamplingBg ||
     toolMode === 'redact' ||
     toolMode === 'crop' ||
-    toolMode === 'highlight' ||
+    (toolMode === 'highlight' && highlightSubMode === 'box') ||
     toolMode === 'draw'
       ? 'cursor-crosshair-tool'
-      : toolMode === 'text'
+      : toolMode === 'text' || isTextHighlightActive
         ? 'cursor-text-tool'
         : 'cursor-default';
 
@@ -1139,8 +1325,36 @@ export function EditorCanvas({
             </>
           ) : toolMode === 'highlight' ? (
             <>
+              <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950">
+                <button
+                  type="button"
+                  onClick={() => setHighlightSubMode('text')}
+                  className={[
+                    'rounded-md px-2 py-0.5 text-[11px] font-medium transition',
+                    highlightSubMode === 'text'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white',
+                  ].join(' ')}
+                >
+                  Select Text
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHighlightSubMode('box')}
+                  className={[
+                    'rounded-md px-2 py-0.5 text-[11px] font-medium transition',
+                    highlightSubMode === 'box'
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white',
+                  ].join(' ')}
+                >
+                  Draw Box
+                </button>
+              </div>
               <span className="font-medium text-amber-700 dark:text-amber-300">
-                Drag across text or regions to highlight
+                {highlightSubMode === 'text'
+                  ? 'Select words or click a line to highlight'
+                  : 'Drag a box over any area to highlight'}
               </span>
               <div className="flex items-center gap-1.5">
                 <span className="text-slate-500 dark:text-slate-400">Color:</span>
@@ -1317,6 +1531,15 @@ export function EditorCanvas({
           className={`relative shrink-0 rounded-sm bg-white shadow-md ring-1 ring-slate-200 dark:shadow-2xl dark:ring-slate-800 ${stageCursorClass}`}
         >
           <canvas ref={canvasRef} className="block bg-white" />
+
+          {isTextHighlightActive && (
+            <div
+              ref={textLayerRef}
+              onMouseUp={handleTextLayerMouseUp}
+              style={{ '--total-scale-factor': zoom } as CSSProperties}
+              className="textLayer z-[15]"
+            />
+          )}
 
           {isRendering && (
             <div className="pointer-events-none absolute right-3 top-3 z-30 flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/90 px-2.5 py-1 text-[11px] text-slate-700 shadow-sm dark:border-slate-700 dark:bg-slate-900/85 dark:text-slate-200">

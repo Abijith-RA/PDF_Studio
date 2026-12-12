@@ -1,5 +1,9 @@
 import type { PageViewport, PDFPageProxy } from 'pdfjs-dist';
-import type { TextItem, TextMarkedContent } from 'pdfjs-dist/types/src/display/api';
+import type {
+  TextContent,
+  TextItem,
+  TextMarkedContent,
+} from 'pdfjs-dist/types/src/display/api';
 import type { DetectedTextItem } from '../types/pdf';
 import { clampNormalizedRect } from './pdfValidation';
 import { pdfjsLib } from './pdfWorker';
@@ -129,12 +133,13 @@ export async function extractPageTextItems(
   page: PDFPageProxy,
   viewport: PageViewport,
   canvasCtx: CanvasRenderingContext2D,
+  preloadedTextContent?: TextContent,
 ): Promise<DetectedTextItem[]> {
   if (viewport.width <= 0 || viewport.height <= 0) {
     return [];
   }
 
-  const textContent = await page.getTextContent();
+  const textContent = preloadedTextContent ?? (await page.getTextContent());
   const rawBoxes: RawTextBox[] = [];
 
   for (const rawItem of textContent.items) {

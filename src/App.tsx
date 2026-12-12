@@ -927,6 +927,19 @@ export function App() {
     [updateActivePage],
   );
 
+  const handleAddHighlights = useCallback(
+    (boxes: HighlightBox[]) => {
+      if (boxes.length === 0) {
+        return;
+      }
+      updateActivePage((page) => ({
+        ...page,
+        highlights: [...page.highlights, ...boxes],
+      }));
+    },
+    [updateActivePage],
+  );
+
   const handleUpdateHighlight = useCallback(
     (id: string, patch: Partial<HighlightBox>) => {
       updateActivePage((page) => ({
@@ -1296,6 +1309,7 @@ export function App() {
               onUpdateStamp={handleUpdateStamp}
               onDeleteStamp={handleDeleteStamp}
               onAddHighlight={handleAddHighlight}
+              onAddHighlights={handleAddHighlights}
               onUpdateHighlight={handleUpdateHighlight}
               onDeleteHighlight={handleDeleteHighlight}
               onAddDrawing={handleAddDrawing}
