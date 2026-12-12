@@ -40,6 +40,11 @@ import {
   validatePdfFile,
 } from './utils/pdfValidation';
 import { pdfjsLib } from './utils/pdfWorker';
+import {
+  classifyRuntimeError,
+  classifyValidationError,
+  logAppEvent,
+} from './utils/remoteLogger';
 
 async function destroyPdfDocument(doc: PDFDocumentProxy): Promise<void> {
   try {
@@ -215,6 +220,11 @@ export function App() {
       const validation = await validatePdfFile(file);
       if (!validation.valid) {
         setUploadError(validation.error);
+        logAppEvent({
+          level: 'warn',
+          event: 'pdf_load_error',
+          error_code: classifyValidationError(validation.error),
+        });
         return;
       }
 
@@ -247,10 +257,21 @@ export function App() {
           'success',
           `Loaded ${doc.numPages} page${doc.numPages === 1 ? '' : 's'} locally.`,
         );
+        logAppEvent({
+          level: 'info',
+          event: 'pdf_loaded',
+          page_count: doc.numPages,
+        });
       } catch (err: unknown) {
         if (seq !== loadSeqRef.current) {
           return;
         }
+
+        logAppEvent({
+          level: 'error',
+          event: 'pdf_load_error',
+          error_code: classifyRuntimeError(err),
+        });
 
         if (
           err instanceof PasswordException ||
@@ -287,6 +308,11 @@ export function App() {
       const validation = await validatePdfFile(file);
       if (!validation.valid) {
         pushToast('error', validation.error);
+        logAppEvent({
+          level: 'warn',
+          event: 'pdf_merge_error',
+          error_code: classifyValidationError(validation.error),
+        });
         return;
       }
 
@@ -312,7 +338,17 @@ export function App() {
           'success',
           `Merged ${doc.numPages} page${doc.numPages === 1 ? '' : 's'} from ${file.name}.`,
         );
+        logAppEvent({
+          level: 'info',
+          event: 'pdf_merged',
+          page_count: doc.numPages,
+        });
       } catch (err: unknown) {
+        logAppEvent({
+          level: 'error',
+          event: 'pdf_merge_error',
+          error_code: classifyRuntimeError(err),
+        });
         if (
           err instanceof PasswordException ||
           (err instanceof Error && err.name === 'PasswordException')
@@ -853,7 +889,17 @@ export function App() {
             `Extracted ${indices.length} page${indices.length === 1 ? '' : 's'} to ${extractName}.`,
           );
         }
+        logAppEvent({
+          level: 'info',
+          event: 'pdf_extracted',
+          page_count: indices.length,
+        });
       } catch (err: unknown) {
+        logAppEvent({
+          level: 'error',
+          event: 'pdf_extract_error',
+          error_code: classifyRuntimeError(err, 'ExtractFailed'),
+        });
         pushToast(
           'error',
           err instanceof Error ? err.message : 'Failed to extract selected pages.',
@@ -875,7 +921,18 @@ export function App() {
       const exportedBytes = await exportEditedPdf(sourceBytesMap, pages);
       triggerSecureDownload(exportedBytes, safeName);
       pushToast('success', `Clean PDF downloaded as ${safeName}.`);
+      logAppEvent({
+        level: 'info',
+        event: 'pdf_exported',
+        page_count: pages.length,
+      });
     } catch (err: unknown) {
+      logAppEvent({
+        level: 'error',
+        event: 'pdf_export_error',
+        page_count: pages.length,
+        error_code: classifyRuntimeError(err, 'ExportFailed'),
+      });
       pushToast(
         'error',
         err instanceof Error ? err.message : 'Failed to export PDF.',

@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { logAppEvent } from '../utils/remoteLogger';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -26,6 +27,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   public override componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error('PDF Editor ErrorBoundary caught error:', error, info.componentStack);
+    logAppEvent({
+      level: 'error',
+      event: 'render_crash',
+      error_code: 'RenderCrash',
+    });
   }
 
   private handleReset = (): void => {
