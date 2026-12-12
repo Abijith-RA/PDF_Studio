@@ -1128,15 +1128,6 @@ export function EditorCanvas({
                   aria-label="Text color"
                   className="h-7 w-8 cursor-pointer rounded border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-950"
                 />
-                <input
-                  type="text"
-                  value={selectedText.color}
-                  onChange={(e) =>
-                    onUpdateTextOverlay(selectedText.id, { color: e.target.value })
-                  }
-                  aria-label="Text hex color"
-                  className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400"
-                />
               </label>
               <button
                 type="button"
@@ -1480,38 +1471,32 @@ export function EditorCanvas({
               </label>
             </>
           ) : (
-            <>
-              <span className="font-medium text-amber-700 dark:text-amber-300">
-                Drag across any area to whiteout or redact
-              </span>
-              <div className="flex items-center gap-1.5">
-                <span className="text-slate-500 dark:text-slate-400">Mode:</span>
-                <button
-                  type="button"
-                  onClick={() => setDefaultRedactColor('#ffffff')}
-                  className={[
-                    'rounded-md border px-2 py-1 text-xs',
-                    defaultRedactColor === '#ffffff'
-                      ? 'border-blue-600 bg-white font-medium text-slate-900 ring-1 ring-blue-600/30 dark:border-blue-400'
-                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
-                  ].join(' ')}
-                >
-                  Whiteout (#FFFFFF)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDefaultRedactColor('#000000')}
-                  className={[
-                    'rounded-md border px-2 py-1 text-xs',
-                    defaultRedactColor === '#000000'
-                      ? 'border-blue-600 bg-black font-medium text-white ring-1 ring-blue-600/30 dark:border-blue-400'
-                      : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
-                  ].join(' ')}
-                >
-                  Black Redact (#000000)
-                </button>
-              </div>
-            </>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setDefaultRedactColor('#ffffff')}
+                className={[
+                  'rounded-md border px-2.5 py-1 text-xs',
+                  defaultRedactColor === '#ffffff'
+                    ? 'border-blue-600 bg-white font-medium text-slate-900 ring-1 ring-blue-600/30 dark:border-blue-400'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                ].join(' ')}
+              >
+                Whiteout
+              </button>
+              <button
+                type="button"
+                onClick={() => setDefaultRedactColor('#000000')}
+                className={[
+                  'rounded-md border px-2.5 py-1 text-xs',
+                  defaultRedactColor === '#000000'
+                    ? 'border-blue-600 bg-black font-medium text-white ring-1 ring-blue-600/30 dark:border-blue-400'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                ].join(' ')}
+              >
+                Black Redact
+              </button>
+            </div>
           )}
         </div>
       )}
