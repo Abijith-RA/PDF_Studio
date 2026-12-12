@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   InvalidPDFException,
   PasswordException,
@@ -77,12 +77,14 @@ async function renderPageThumbnail(
 
 export function App() {
   const { themeMode, resolvedTheme, cycleTheme } = useTheme();
-  const [masterBytes, setMasterBytes] = useState<ArrayBuffer | null>(null);
-  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
-  const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
+  const [sourceBytesMap, setSourceBytesMap] = useState<Record<string, ArrayBuffer>>({});
+  const [sourcePdfDocs, setSourcePdfDocs] = useState<Record<string, PDFDocumentProxy>>({});
+  const sourcePdfDocsRef = useRef<Record<string, PDFDocumentProxy>>({});
+  const mergeInputRef = useRef<HTMLInputElement | null>(null);
   const loadSeqRef = useRef(0);
 
   const [isLoadingFile, setIsLoadingFile] = useState(false);
+  const [isMergingFile, setIsMergingFile] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
 
@@ -126,26 +128,26 @@ export function App() {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const destroyCurrentPdfDoc = useCallback(() => {
-    const current = pdfDocRef.current;
-    if (current) {
-      pdfDocRef.current = null;
-      void destroyPdfDocument(current);
+  const destroyAllPdfDocs = useCallback(() => {
+    const docs = Object.values(sourcePdfDocsRef.current);
+    sourcePdfDocsRef.current = {};
+    for (const doc of docs) {
+      void destroyPdfDocument(doc);
     }
   }, []);
 
   useEffect(() => {
     return () => {
       loadSeqRef.current += 1;
-      destroyCurrentPdfDoc();
+      destroyAllPdfDocs();
     };
-  }, [destroyCurrentPdfDoc]);
+  }, [destroyAllPdfDocs]);
 
   const resetWorkspace = useCallback(() => {
     loadSeqRef.current += 1;
-    destroyCurrentPdfDoc();
-    setPdfDoc(null);
-    setMasterBytes(null);
+    destroyAllPdfDocs();
+    setSourcePdfDocs({});
+    setSourceBytesMap({});
     resetHistory([]);
     setActivePageIndex(0);
     setSelectedForExtract(new Set());
@@ -155,7 +157,53 @@ export function App() {
     setOutputFilename('edited-document.pdf');
     setIsExtractModalOpen(false);
     setIsSignatureModalOpen(false);
-  }, [destroyCurrentPdfDoc, resetHistory]);
+  }, [destroyAllPdfDocs, resetHistory]);
+
+  const loadPdfSource = useCallback(
+    async (
+      file: File,
+    ): Promise<{
+      sourceId: string;
+      buffer: ArrayBuffer;
+      doc: PDFDocumentProxy;
+      newPages: PageState[];
+    }> => {
+      const buffer = await file.arrayBuffer();
+      // Always pass buffer.slice(0) so PDF.js worker never detaches the master ArrayBuffer
+      const loadingTask = pdfjsLib.getDocument({ data: buffer.slice(0) });
+      const candidateDoc = await loadingTask.promise;
+
+      try {
+        if (candidateDoc.numPages < 1) {
+          throw new Error('The PDF contains zero pages.');
+        }
+
+        const sourceId = crypto.randomUUID();
+        const newPages: PageState[] = [];
+        for (let pageNum = 1; pageNum <= candidateDoc.numPages; pageNum += 1) {
+          const thumbnailUrl = await renderPageThumbnail(candidateDoc, pageNum);
+          newPages.push({
+            id: crypto.randomUUID(),
+            sourceId,
+            originalIndex: pageNum - 1,
+            rotation: 0,
+            crop: null,
+            texts: [],
+            redactions: [],
+            editedTexts: [],
+            stamps: [],
+            thumbnailUrl,
+          });
+        }
+
+        return { sourceId, buffer, doc: candidateDoc, newPages };
+      } catch (err: unknown) {
+        void destroyPdfDocument(candidateDoc);
+        throw err;
+      }
+    },
+    [],
+  );
 
   const handleFileSelected = useCallback(
     async (file: File) => {
@@ -169,52 +217,20 @@ export function App() {
       const seq = ++loadSeqRef.current;
       setIsLoadingFile(true);
 
-      let candidateDoc: PDFDocumentProxy | null = null;
-
       try {
-        const buffer = await file.arrayBuffer();
+        const { sourceId, buffer, doc, newPages } = await loadPdfSource(file);
+
         if (seq !== loadSeqRef.current) {
+          void destroyPdfDocument(doc);
           return;
         }
 
-        // Always pass buffer.slice(0) so PDF.js worker never detaches masterBytes
-        const loadingTask = pdfjsLib.getDocument({ data: buffer.slice(0) });
-        candidateDoc = await loadingTask.promise;
-
-        if (seq !== loadSeqRef.current) {
-          void destroyPdfDocument(candidateDoc);
-          return;
-        }
-
-        if (candidateDoc.numPages < 1) {
-          throw new Error('The PDF contains zero pages.');
-        }
-
-        const initialPages: PageState[] = [];
-        for (let pageNum = 1; pageNum <= candidateDoc.numPages; pageNum += 1) {
-          if (seq !== loadSeqRef.current) {
-            void destroyPdfDocument(candidateDoc);
-            return;
-          }
-          const thumbnailUrl = await renderPageThumbnail(candidateDoc, pageNum);
-          initialPages.push({
-            id: crypto.randomUUID(),
-            originalIndex: pageNum - 1,
-            rotation: 0,
-            crop: null,
-            texts: [],
-            redactions: [],
-            editedTexts: [],
-            stamps: [],
-            thumbnailUrl,
-          });
-        }
-
-        destroyCurrentPdfDoc();
-        pdfDocRef.current = candidateDoc;
-        setPdfDoc(candidateDoc);
-        setMasterBytes(buffer);
-        resetHistory(initialPages);
+        destroyAllPdfDocs();
+        const nextDocs = { [sourceId]: doc };
+        sourcePdfDocsRef.current = nextDocs;
+        setSourcePdfDocs(nextDocs);
+        setSourceBytesMap({ [sourceId]: buffer });
+        resetHistory(newPages);
         setActivePageIndex(0);
         setSelectedForExtract(new Set());
         setSelectedOverlay(null);
@@ -225,12 +241,9 @@ export function App() {
         setOutputFilename(sanitizeFilename(`${baseName}-edited.pdf`));
         pushToast(
           'success',
-          `Loaded ${candidateDoc.numPages} page${candidateDoc.numPages === 1 ? '' : 's'} locally.`,
+          `Loaded ${doc.numPages} page${doc.numPages === 1 ? '' : 's'} locally.`,
         );
       } catch (err: unknown) {
-        if (candidateDoc) {
-          void destroyPdfDocument(candidateDoc);
-        }
         if (seq !== loadSeqRef.current) {
           return;
         }
@@ -262,13 +275,74 @@ export function App() {
         }
       }
     },
-    [destroyCurrentPdfDoc, pushToast, resetHistory],
+    [destroyAllPdfDocs, loadPdfSource, pushToast, resetHistory],
+  );
+
+  const handleMergePdfFile = useCallback(
+    async (file: File) => {
+      const validation = await validatePdfFile(file);
+      if (!validation.valid) {
+        pushToast('error', validation.error);
+        return;
+      }
+
+      const seq = loadSeqRef.current;
+      setIsMergingFile(true);
+
+      try {
+        const { sourceId, buffer, doc, newPages } = await loadPdfSource(file);
+        if (seq !== loadSeqRef.current) {
+          void destroyPdfDocument(doc);
+          return;
+        }
+
+        sourcePdfDocsRef.current = {
+          ...sourcePdfDocsRef.current,
+          [sourceId]: doc,
+        };
+        setSourcePdfDocs((prev) => ({ ...prev, [sourceId]: doc }));
+        setSourceBytesMap((prev) => ({ ...prev, [sourceId]: buffer }));
+        setPages((prev) => [...prev, ...newPages]);
+
+        pushToast(
+          'success',
+          `Merged ${doc.numPages} page${doc.numPages === 1 ? '' : 's'} from ${file.name}.`,
+        );
+      } catch (err: unknown) {
+        if (
+          err instanceof PasswordException ||
+          (err instanceof Error && err.name === 'PasswordException')
+        ) {
+          pushToast('error', 'Cannot merge an encrypted or password-protected PDF.');
+        } else {
+          pushToast(
+            'error',
+            err instanceof Error ? err.message : 'Failed to merge PDF file.',
+          );
+        }
+      } finally {
+        setIsMergingFile(false);
+      }
+    },
+    [loadPdfSource, pushToast, setPages],
+  );
+
+  const handleMergeInputChange = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = '';
+      if (file) {
+        void handleMergePdfFile(file);
+      }
+    },
+    [handleMergePdfFile],
   );
 
   // Page manipulation helpers
   const safeActivePageIndex =
     pages.length > 0 ? Math.min(activePageIndex, pages.length - 1) : 0;
   const activePage = pages[safeActivePageIndex] ?? null;
+  const activePdfDoc = activePage ? sourcePdfDocs[activePage.sourceId] ?? null : null;
 
   const updateActivePage = useCallback(
     (updater: (page: PageState) => PageState) => {
@@ -295,16 +369,92 @@ export function App() {
         return next;
       });
 
-      if (activePageIndex === index) {
+      if (safeActivePageIndex === index) {
         setActivePageIndex(target);
-      } else if (activePageIndex === target) {
+      } else if (safeActivePageIndex === target) {
         setActivePageIndex(index);
       }
 
       setSelectedForExtract(new Set());
       setSelectedOverlay(null);
     },
-    [activePageIndex, pages.length, setPages],
+    [pages.length, safeActivePageIndex, setPages],
+  );
+
+  const handleReorderPage = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= pages.length ||
+        toIndex >= pages.length
+      ) {
+        return;
+      }
+
+      const activeId = activePage?.id ?? null;
+      setPages((prev) => {
+        const next = [...prev];
+        const [moved] = next.splice(fromIndex, 1);
+        next.splice(toIndex, 0, moved);
+        return next;
+      });
+
+      if (activeId) {
+        if (safeActivePageIndex === fromIndex) {
+          setActivePageIndex(toIndex);
+        } else if (fromIndex < safeActivePageIndex && toIndex >= safeActivePageIndex) {
+          setActivePageIndex(safeActivePageIndex - 1);
+        } else if (fromIndex > safeActivePageIndex && toIndex <= safeActivePageIndex) {
+          setActivePageIndex(safeActivePageIndex + 1);
+        }
+      }
+
+      setSelectedForExtract(new Set());
+      setSelectedOverlay(null);
+    },
+    [activePage?.id, pages.length, safeActivePageIndex, setPages],
+  );
+
+  const handleDuplicatePage = useCallback(
+    (index: number) => {
+      const targetPage = pages[index];
+      if (!targetPage) {
+        return;
+      }
+
+      const cloned: PageState = {
+        ...targetPage,
+        id: crypto.randomUUID(),
+        crop: targetPage.crop ? { ...targetPage.crop } : null,
+        texts: targetPage.texts.map((t) => ({ ...t, id: crypto.randomUUID() })),
+        redactions: targetPage.redactions.map((r) => ({
+          ...r,
+          id: crypto.randomUUID(),
+          rect: { ...r.rect },
+        })),
+        editedTexts: targetPage.editedTexts.map((et) => ({
+          ...et,
+          originalRect: { ...et.originalRect },
+        })),
+        stamps: targetPage.stamps.map((s) => ({
+          ...s,
+          id: crypto.randomUUID(),
+          rect: { ...s.rect },
+        })),
+      };
+
+      setPages((prev) => {
+        const next = [...prev];
+        next.splice(index + 1, 0, cloned);
+        return next;
+      });
+      setActivePageIndex(index + 1);
+      setSelectedOverlay(null);
+      pushToast('info', `Duplicated page ${index + 1}.`);
+    },
+    [pages, pushToast, setPages],
   );
 
   const handleRotatePage = useCallback(
@@ -588,12 +738,12 @@ export function App() {
   // Extract / Cut and Export
   const handleExtractPages = useCallback(
     async (indices: number[], removeFromCurrent: boolean) => {
-      if (!masterBytes) {
+      if (Object.keys(sourceBytesMap).length === 0) {
         return;
       }
 
       try {
-        const extractedBytes = await extractPagesPdf(masterBytes, pages, indices);
+        const extractedBytes = await extractPagesPdf(sourceBytesMap, pages, indices);
         const baseStem = sanitizeFilename(outputFilename).replace(/\.pdf$/i, '');
         const extractName = `${baseStem}-extracted.pdf`;
         triggerSecureDownload(extractedBytes, extractName);
@@ -622,11 +772,11 @@ export function App() {
         );
       }
     },
-    [masterBytes, outputFilename, pages, pushToast, setPages],
+    [outputFilename, pages, pushToast, setPages, sourceBytesMap],
   );
 
   const handleExport = useCallback(async () => {
-    if (!masterBytes || pages.length === 0) {
+    if (Object.keys(sourceBytesMap).length === 0 || pages.length === 0) {
       return;
     }
 
@@ -634,7 +784,7 @@ export function App() {
     try {
       const safeName = sanitizeFilename(outputFilename);
       setOutputFilename(safeName);
-      const exportedBytes = await exportEditedPdf(masterBytes, pages);
+      const exportedBytes = await exportEditedPdf(sourceBytesMap, pages);
       triggerSecureDownload(exportedBytes, safeName);
       pushToast('success', `Clean PDF downloaded as ${safeName}.`);
     } catch (err: unknown) {
@@ -645,11 +795,11 @@ export function App() {
     } finally {
       setIsExporting(false);
     }
-  }, [masterBytes, outputFilename, pages, pushToast]);
+  }, [outputFilename, pages, pushToast, sourceBytesMap]);
 
   // Global keyboard shortcuts (Ctrl+Z / Ctrl+Y / Delete)
   useEffect(() => {
-    if (!pdfDoc) {
+    if (!activePdfDoc) {
       return;
     }
 
@@ -702,11 +852,11 @@ export function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    activePdfDoc,
     handleDeleteRedaction,
     handleDeleteStamp,
     handleDeleteTextOverlay,
     handleResetEditedText,
-    pdfDoc,
     redo,
     selectedOverlay,
     undo,
@@ -714,7 +864,15 @@ export function App() {
 
   return (
     <ErrorBoundary onReset={resetWorkspace}>
-      {!pdfDoc || !activePage ? (
+      <input
+        ref={mergeInputRef}
+        type="file"
+        accept=".pdf,application/pdf"
+        onChange={handleMergeInputChange}
+        className="hidden"
+      />
+
+      {!activePdfDoc || !activePage ? (
         <UploadDropzone
           onFileSelected={(file) => void handleFileSelected(file)}
           isLoading={isLoadingFile}
@@ -737,6 +895,8 @@ export function App() {
             onUndo={undo}
             onRedo={redo}
             onUploadNew={resetWorkspace}
+            onMergePdf={() => mergeInputRef.current?.click()}
+            isMerging={isMergingFile}
             onOpenSignatureModal={() => setIsSignatureModalOpen(true)}
             onOpenExtractModal={() => setIsExtractModalOpen(true)}
             extractSelectionCount={selectedForExtract.size}
@@ -763,13 +923,17 @@ export function App() {
               }}
               onToggleExtractSelect={handleToggleExtractSelect}
               onMovePage={handleMovePage}
+              onReorderPage={handleReorderPage}
+              onDuplicatePage={handleDuplicatePage}
               onRotatePage={handleRotatePage}
               onDeletePage={handleDeletePage}
               onOpenExtractModal={() => setIsExtractModalOpen(true)}
+              onRequestMergePdf={() => mergeInputRef.current?.click()}
+              isMerging={isMergingFile}
             />
 
             <EditorCanvas
-              pdfDoc={pdfDoc}
+              pdfDoc={activePdfDoc}
               pageState={activePage}
               zoom={zoom}
               toolMode={toolMode}

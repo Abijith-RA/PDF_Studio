@@ -52,6 +52,7 @@ export interface ImageStamp {
 
 export interface PageState {
   id: string;
+  sourceId: string;
   originalIndex: number;
   rotation: 0 | 90 | 180 | 270;
   crop: NormalizedRect | null;

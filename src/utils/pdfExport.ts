@@ -288,18 +288,37 @@ function applyPageEdits(
   }
 }
 
+export type PdfSourceInput = ArrayBuffer | Record<string, ArrayBuffer>;
+
 async function buildDocumentFromPageStates(
-  originalBytes: ArrayBuffer,
+  sources: PdfSourceInput,
   targetPages: PageState[],
 ): Promise<Uint8Array> {
   if (targetPages.length === 0) {
     throw new Error('Cannot export an empty PDF with zero pages.');
   }
 
-  const srcDoc = await PDFDocument.load(originalBytes, {
-    ignoreEncryption: false,
-    updateMetadata: false,
-  });
+  const loadedDocs = new Map<string, PDFDocument>();
+  const getSourceDoc = async (sourceId: string): Promise<PDFDocument> => {
+    const existing = loadedDocs.get(sourceId);
+    if (existing) {
+      return existing;
+    }
+
+    const bytes =
+      sources instanceof ArrayBuffer ? sources : sources[sourceId];
+    if (!bytes) {
+      throw new Error(`Missing source PDF buffer for "${sourceId}".`);
+    }
+
+    const doc = await PDFDocument.load(bytes, {
+      ignoreEncryption: false,
+      updateMetadata: false,
+    });
+    loadedDocs.set(sourceId, doc);
+    return doc;
+  };
+
   const outDoc = await PDFDocument.create({ updateMetadata: false });
 
   const regularFont = await outDoc.embedFont(StandardFonts.Helvetica);
@@ -316,14 +335,12 @@ async function buildDocumentFromPageStates(
     }
   }
 
-  const sourceIndices = targetPages.map((page) => page.originalIndex);
-  const copiedPages = await outDoc.copyPages(srcDoc, sourceIndices);
-
-  copiedPages.forEach((copiedPage, idx) => {
-    const state = targetPages[idx];
+  for (const state of targetPages) {
+    const srcDoc = await getSourceDoc(state.sourceId);
+    const [copiedPage] = await outDoc.copyPages(srcDoc, [state.originalIndex]);
     applyPageEdits(copiedPage, state, regularFont, boldFont, embeddedImages);
     outDoc.addPage(copiedPage);
-  });
+  }
 
   // Strip identifying producer/creator metadata for privacy
   outDoc.setProducer('');
@@ -340,10 +357,10 @@ async function buildDocumentFromPageStates(
  * redactions, and text overlays flattened into a clean PDF byte array.
  */
 export async function exportEditedPdf(
-  originalBytes: ArrayBuffer,
+  sources: PdfSourceInput,
   pages: PageState[],
 ): Promise<Uint8Array> {
-  return buildDocumentFromPageStates(originalBytes, pages);
+  return buildDocumentFromPageStates(sources, pages);
 }
 
 /**
@@ -351,7 +368,7 @@ export async function exportEditedPdf(
  * standalone PDF document, preserving their edits.
  */
 export async function extractPagesPdf(
-  originalBytes: ArrayBuffer,
+  sources: PdfSourceInput,
   pages: PageState[],
   selectedIndices: number[],
 ): Promise<Uint8Array> {
@@ -364,7 +381,7 @@ export async function extractPagesPdf(
   }
 
   const subset = uniqueSorted.map((idx) => pages[idx]);
-  return buildDocumentFromPageStates(originalBytes, subset);
+  return buildDocumentFromPageStates(sources, subset);
 }
 
 /**
