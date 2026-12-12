@@ -34,6 +34,8 @@ import {
   triggerSecureDownload,
 } from './utils/pdfExport';
 import {
+  MAX_TOTAL_PAGES,
+  MAX_TOTAL_SOURCE_BYTES,
   rotateNormalizedPointCW,
   rotateNormalizedRectCW,
   sanitizeFilename,
@@ -254,6 +256,7 @@ export function App() {
   const loadPdfSource = useCallback(
     async (
       file: File,
+      maxAllowedPages: number = MAX_TOTAL_PAGES,
     ): Promise<{
       sourceId: string;
       buffer: ArrayBuffer;
@@ -268,6 +271,12 @@ export function App() {
       try {
         if (candidateDoc.numPages < 1) {
           throw new Error('The PDF contains zero pages.');
+        }
+
+        if (candidateDoc.numPages > maxAllowedPages) {
+          throw new Error(
+            `This operation exceeds the maximum of ${MAX_TOTAL_PAGES} pages in browser memory.`,
+          );
         }
 
         const sourceId = crypto.randomUUID();
@@ -401,11 +410,40 @@ export function App() {
         return;
       }
 
+      const existingBytes = Object.values(sourceBytesMap).reduce(
+        (sum, buf) => sum + buf.byteLength,
+        0,
+      );
+      if (existingBytes + file.size > MAX_TOTAL_SOURCE_BYTES) {
+        const msg = 'Combined PDFs exceed the 200 MB browser memory limit.';
+        pushToast('error', msg);
+        logAppEvent({
+          level: 'warn',
+          event: 'pdf_merge_error',
+          error_code: 'TotalSizeExceeded',
+        });
+        return;
+      }
+
+      const remainingPageBudget = MAX_TOTAL_PAGES - pages.length;
+      if (remainingPageBudget <= 0) {
+        pushToast('error', `Maximum limit of ${MAX_TOTAL_PAGES} pages reached.`);
+        logAppEvent({
+          level: 'warn',
+          event: 'pdf_merge_error',
+          error_code: 'PageLimitExceeded',
+        });
+        return;
+      }
+
       const seq = loadSeqRef.current;
       setIsMergingFile(true);
 
       try {
-        const { sourceId, buffer, doc, newPages } = await loadPdfSource(file);
+        const { sourceId, buffer, doc, newPages } = await loadPdfSource(
+          file,
+          remainingPageBudget,
+        );
         if (seq !== loadSeqRef.current) {
           void destroyPdfDocument(doc);
           return;
@@ -449,7 +487,7 @@ export function App() {
         setIsMergingFile(false);
       }
     },
-    [loadPdfSource, pushToast, setPages],
+    [loadPdfSource, pages.length, pushToast, setPages, sourceBytesMap],
   );
 
   const handleMergeInputChange = useCallback(
@@ -977,7 +1015,12 @@ export function App() {
       }
 
       try {
-        const extractedBytes = await extractPagesPdf(sourceBytesMap, pages, indices);
+        const extractedBytes = await extractPagesPdf(
+          sourceBytesMap,
+          pages,
+          indices,
+          sourcePdfDocs,
+        );
         const baseStem = sanitizeFilename(outputFilename).replace(/\.pdf$/i, '');
         const extractName = `${baseStem}-extracted.pdf`;
         triggerSecureDownload(extractedBytes, extractName);
@@ -1016,7 +1059,7 @@ export function App() {
         );
       }
     },
-    [outputFilename, pages, pushToast, setPages, sourceBytesMap],
+    [outputFilename, pages, pushToast, setPages, sourceBytesMap, sourcePdfDocs],
   );
 
   const handleExport = useCallback(async () => {
@@ -1028,9 +1071,21 @@ export function App() {
     try {
       const safeName = sanitizeFilename(outputFilename);
       setOutputFilename(safeName);
-      const exportedBytes = await exportEditedPdf(sourceBytesMap, pages);
+      const exportedBytes = await exportEditedPdf(
+        sourceBytesMap,
+        pages,
+        sourcePdfDocs,
+      );
+      const hasFlattenedPages = pages.some(
+        (p) => p.redactions.length > 0 || p.editedTexts.length > 0,
+      );
       triggerSecureDownload(exportedBytes, safeName);
-      pushToast('success', `Clean PDF downloaded as ${safeName}.`);
+      pushToast(
+        'success',
+        hasFlattenedPages
+          ? `Exported ${safeName} (redacted pages flattened securely).`
+          : `Clean PDF downloaded as ${safeName}.`,
+      );
       logAppEvent({
         level: 'info',
         event: 'pdf_exported',
@@ -1050,7 +1105,7 @@ export function App() {
     } finally {
       setIsExporting(false);
     }
-  }, [outputFilename, pages, pushToast, sourceBytesMap]);
+  }, [outputFilename, pages, pushToast, sourceBytesMap, sourcePdfDocs]);
 
   // Global keyboard shortcuts (Ctrl+Z / Ctrl+Y / Ctrl+S / Escape / Delete)
   useEffect(() => {

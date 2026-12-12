@@ -180,39 +180,80 @@ export function packSessionBinary(data: PersistedSessionData): Uint8Array {
   return out;
 }
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_UNPACK_SOURCES = 50;
+
+function readUint32Bounded(
+  view: DataView,
+  offset: number,
+  totalLength: number,
+): number {
+  if (offset + 4 > totalLength) {
+    throw new Error('Truncated session header');
+  }
+  return view.getUint32(offset, true);
+}
+
 /**
- * Unpacks the binary session frame produced by `packSessionBinary`.
+ * Unpacks the binary session frame produced by `packSessionBinary` with strict bounds checks.
  */
 export function unpackSessionBinary(bytes: Uint8Array): PersistedSessionData {
   const decoder = new TextDecoder();
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const totalLength = bytes.byteLength;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, totalLength);
   let offset = 0;
 
-  const metaLen = view.getUint32(offset, true);
+  const metaLen = readUint32Bounded(view, offset, totalLength);
   offset += 4;
+  if (metaLen > totalLength - offset) {
+    throw new Error('Invalid session metadata length');
+  }
+
   const metaJson = decoder.decode(bytes.subarray(offset, offset + metaLen));
   offset += metaLen;
 
   const meta = JSON.parse(metaJson) as PersistedSessionMeta;
-  const sourceCount = view.getUint32(offset, true);
-  offset += 4;
+  if (!meta || typeof meta !== 'object' || !Array.isArray(meta.pages)) {
+    throw new Error('Invalid session metadata');
+  }
 
-  const sources: Record<string, ArrayBuffer> = {};
+  const sourceCount = readUint32Bounded(view, offset, totalLength);
+  offset += 4;
+  if (sourceCount > MAX_UNPACK_SOURCES) {
+    throw new Error('Too many sources in session');
+  }
+
+  const sources: Record<string, ArrayBuffer> = Object.create(null) as Record<
+    string,
+    ArrayBuffer
+  >;
   for (let i = 0; i < sourceCount; i += 1) {
-    const idLen = view.getUint32(offset, true);
+    const idLen = readUint32Bounded(view, offset, totalLength);
     offset += 4;
+    if (idLen === 0 || idLen > 128 || idLen > totalLength - offset) {
+      throw new Error('Invalid source ID length');
+    }
     const sourceId = decoder.decode(bytes.subarray(offset, offset + idLen));
     offset += idLen;
+    if (FORBIDDEN_KEYS.has(sourceId)) {
+      throw new Error('Invalid source ID');
+    }
 
-    const bufLen = view.getUint32(offset, true);
+    const bufLen = readUint32Bounded(view, offset, totalLength);
     offset += 4;
+    if (bufLen > totalLength - offset) {
+      throw new Error('Invalid source buffer length');
+    }
     const slice = bytes.slice(offset, offset + bufLen);
     offset += bufLen;
     sources[sourceId] = slice.buffer;
   }
 
   return {
-    ...meta,
+    pages: meta.pages,
+    activePageIndex: meta.activePageIndex,
+    zoom: meta.zoom,
+    outputFilename: meta.outputFilename,
     sources,
   };
 }

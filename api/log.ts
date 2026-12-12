@@ -4,6 +4,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 const MAX_BODY_BYTES = 2048;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 30;
+const GLOBAL_RATE_MAX_REQUESTS = 150;
+const UPSTREAM_TIMEOUT_MS = 4000;
 const PROCESS_SALT = randomBytes(32);
 
 const ALLOWED_LEVELS = new Set(['info', 'warn', 'error']);
@@ -37,6 +39,7 @@ interface RateBucket {
 }
 
 const rateBuckets = new Map<string, RateBucket>();
+let globalBucket: RateBucket = { count: 0, resetAt: Date.now() + RATE_WINDOW_MS };
 
 interface ValidatedLogRow {
   level: string;
@@ -61,13 +64,20 @@ function sendJson(
 }
 
 function getEphemeralRateKey(req: IncomingMessage): string {
+  // Prefer Vercel's authoritative header over client-spoofable x-forwarded-for
+  const vercelIp = req.headers['x-vercel-forwarded-for'];
+  const realIp = req.headers['x-real-ip'];
   const forwarded = req.headers['x-forwarded-for'];
   const rawIp =
-    typeof forwarded === 'string'
-      ? forwarded.split(',')[0].trim()
-      : Array.isArray(forwarded) && forwarded.length > 0
-        ? forwarded[0].trim()
-        : req.socket?.remoteAddress ?? 'unknown';
+    typeof vercelIp === 'string' && vercelIp.trim().length > 0
+      ? vercelIp.split(',')[0].trim()
+      : typeof realIp === 'string' && realIp.trim().length > 0
+        ? realIp.trim()
+        : req.socket?.remoteAddress
+          ? req.socket.remoteAddress
+          : typeof forwarded === 'string'
+            ? forwarded.split(',')[0].trim()
+            : 'unknown';
 
   // One-way keyed HMAC strictly in memory; never logged or stored in Supabase
   return createHmac('sha256', PROCESS_SALT).update(rawIp).digest('hex');
@@ -75,6 +85,13 @@ function getEphemeralRateKey(req: IncomingMessage): string {
 
 function isRateLimited(rateKey: string): boolean {
   const now = Date.now();
+  if (globalBucket.resetAt <= now) {
+    globalBucket = { count: 0, resetAt: now + RATE_WINDOW_MS };
+  }
+  if (globalBucket.count >= GLOBAL_RATE_MAX_REQUESTS) {
+    return true;
+  }
+
   if (rateBuckets.size > 2000) {
     for (const [key, bucket] of rateBuckets.entries()) {
       if (bucket.resetAt <= now) {
@@ -86,6 +103,7 @@ function isRateLimited(rateKey: string): boolean {
   const existing = rateBuckets.get(rateKey);
   if (!existing || existing.resetAt <= now) {
     rateBuckets.set(rateKey, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    globalBucket.count += 1;
     return false;
   }
 
@@ -94,18 +112,26 @@ function isRateLimited(rateKey: string): boolean {
   }
 
   existing.count += 1;
+  globalBucket.count += 1;
   return false;
 }
 
 function isSameOriginRequest(req: IncomingMessage): boolean {
   const originHeader = req.headers.origin;
+  const hostHeader = req.headers.host;
+
   if (!originHeader) {
+    // On Vercel production/preview, browsers always send Origin or Sec-Fetch-Site on POST
+    if (process.env.VERCEL === '1') {
+      return req.headers['sec-fetch-site'] === 'same-origin';
+    }
     return true;
   }
-  const hostHeader = req.headers.host;
+
   if (!hostHeader) {
     return false;
   }
+
   try {
     const parsedOrigin = new URL(originHeader);
     return parsedOrigin.host === hostHeader;
@@ -287,6 +313,7 @@ export default async function handler(
       method: 'POST',
       headers,
       body: JSON.stringify(validated),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
 
     if (!response.ok) {

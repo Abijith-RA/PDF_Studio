@@ -20,6 +20,8 @@ export type SafeErrorCode =
   | 'PasswordProtected'
   | 'MalformedPdf'
   | 'ZeroPages'
+  | 'PageLimitExceeded'
+  | 'TotalSizeExceeded'
   | 'RenderCrash'
   | 'ExportFailed'
   | 'ExtractFailed'
@@ -75,7 +77,14 @@ export function classifyRuntimeError(
   if (err instanceof Error) {
     if (err.name === 'PasswordException') return 'PasswordProtected';
     if (err.name === 'InvalidPDFException') return 'MalformedPdf';
-    if (err.message.toLowerCase().includes('zero pages')) return 'ZeroPages';
+    const lower = err.message.toLowerCase();
+    if (lower.includes('zero pages')) return 'ZeroPages';
+    if (lower.includes('page limit') || lower.includes('maximum of')) {
+      return 'PageLimitExceeded';
+    }
+    if (lower.includes('200 mb') || lower.includes('combined')) {
+      return 'TotalSizeExceeded';
+    }
   }
   return fallback;
 }
