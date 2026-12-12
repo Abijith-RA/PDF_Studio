@@ -270,14 +270,22 @@ export default async function handler(
   }
 
   try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      apikey: serviceRoleKey,
+      Prefer: 'return=minimal',
+      'User-Agent': 'pdf-studio-vercel-logger/1.0',
+    };
+
+    // Legacy service_role JWTs require Authorization: Bearer, while new sb_secret_* keys
+    // are not JWTs and must only be sent via the apikey header.
+    if (!serviceRoleKey.startsWith('sb_secret_')) {
+      headers.Authorization = `Bearer ${serviceRoleKey}`;
+    }
+
     const response = await fetch(`${supabaseUrl}/rest/v1/app_logs`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        apikey: serviceRoleKey,
-        Authorization: `Bearer ${serviceRoleKey}`,
-        Prefer: 'return=minimal',
-      },
+      headers,
       body: JSON.stringify(validated),
     });
 
