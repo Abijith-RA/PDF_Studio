@@ -45,6 +45,13 @@ import {
   classifyValidationError,
   logAppEvent,
 } from './utils/remoteLogger';
+import {
+  acquireTabSessionLock,
+  clearTabSession,
+  restoreTabSession,
+  saveTabSession,
+  sweepClosedTabSessions,
+} from './utils/tabSessionStore';
 
 async function destroyPdfDocument(doc: PDFDocumentProxy): Promise<void> {
   try {
@@ -89,8 +96,11 @@ export function App() {
   const sourcePdfDocsRef = useRef<Record<string, PDFDocumentProxy>>({});
   const mergeInputRef = useRef<HTMLInputElement | null>(null);
   const loadSeqRef = useRef(0);
+  const tabIdRef = useRef<string | null>(null);
+  const hasHydratedSessionRef = useRef(false);
 
   const [isLoadingFile, setIsLoadingFile] = useState(false);
+  const [isRestoringSession, setIsRestoringSession] = useState(false);
   const [isMergingFile, setIsMergingFile] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -164,7 +174,82 @@ export function App() {
     setOutputFilename('edited-document.pdf');
     setIsExtractModalOpen(false);
     setIsSignatureModalOpen(false);
+    if (tabIdRef.current) {
+      void clearTabSession(tabIdRef.current);
+    }
   }, [destroyAllPdfDocs, resetHistory]);
+
+  // Ephemeral tab-only persistence: survive page reload, wipe completely on tab close
+  useEffect(() => {
+    let cancelled = false;
+    const seqAtMount = loadSeqRef.current;
+    const lockHandle = acquireTabSessionLock();
+    tabIdRef.current = lockHandle.tabId;
+
+    const initTabSession = async (): Promise<void> => {
+      try {
+        await sweepClosedTabSessions(lockHandle.tabId);
+        if (!lockHandle.isReloadCandidate || cancelled) {
+          return;
+        }
+
+        const restored = await restoreTabSession(lockHandle.tabId);
+        if (
+          cancelled ||
+          seqAtMount !== loadSeqRef.current ||
+          !restored ||
+          restored.pages.length === 0
+        ) {
+          return;
+        }
+
+        setIsRestoringSession(true);
+        const restoredDocs: Record<string, PDFDocumentProxy> = {};
+
+        try {
+          for (const [sourceId, buffer] of Object.entries(restored.sources)) {
+            const loadingTask = pdfjsLib.getDocument({ data: buffer.slice(0) });
+            const doc = await loadingTask.promise;
+            restoredDocs[sourceId] = doc;
+            if (cancelled || seqAtMount !== loadSeqRef.current) {
+              for (const d of Object.values(restoredDocs)) {
+                void destroyPdfDocument(d);
+              }
+              return;
+            }
+          }
+
+          destroyAllPdfDocs();
+          sourcePdfDocsRef.current = restoredDocs;
+          setSourcePdfDocs(restoredDocs);
+          setSourceBytesMap(restored.sources);
+          resetHistory(restored.pages);
+          setActivePageIndex(restored.activePageIndex);
+          setZoom(restored.zoom);
+          setOutputFilename(restored.outputFilename);
+          pushToast('info', 'Restored your PDF session after reload.');
+        } catch {
+          for (const d of Object.values(restoredDocs)) {
+            void destroyPdfDocument(d);
+          }
+          void clearTabSession(lockHandle.tabId);
+        } finally {
+          if (!cancelled) {
+            setIsRestoringSession(false);
+          }
+        }
+      } finally {
+        hasHydratedSessionRef.current = true;
+      }
+    };
+
+    void initTabSession();
+
+    return () => {
+      cancelled = true;
+      lockHandle.release();
+    };
+  }, [destroyAllPdfDocs, pushToast, resetHistory]);
 
   const loadPdfSource = useCallback(
     async (
@@ -383,6 +468,31 @@ export function App() {
     pages.length > 0 ? Math.min(activePageIndex, pages.length - 1) : 0;
   const activePage = pages[safeActivePageIndex] ?? null;
   const activePdfDoc = activePage ? sourcePdfDocs[activePage.sourceId] ?? null : null;
+
+  // Debounced encrypted save to tab-scoped session store (survives reload, gone on tab close)
+  useEffect(() => {
+    const tabId = tabIdRef.current;
+    if (
+      !hasHydratedSessionRef.current ||
+      !tabId ||
+      pages.length === 0 ||
+      Object.keys(sourceBytesMap).length === 0
+    ) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void saveTabSession(tabId, {
+        pages,
+        sources: sourceBytesMap,
+        activePageIndex: safeActivePageIndex,
+        zoom,
+        outputFilename,
+      });
+    }, 300);
+
+    return () => window.clearTimeout(timer);
+  }, [pages, sourceBytesMap, safeActivePageIndex, zoom, outputFilename]);
 
   const updateActivePage = useCallback(
     (updater: (page: PageState) => PageState) => {
@@ -1055,7 +1165,7 @@ export function App() {
       {!activePdfDoc || !activePage ? (
         <UploadDropzone
           onFileSelected={(file) => void handleFileSelected(file)}
-          isLoading={isLoadingFile}
+          isLoading={isLoadingFile || isRestoringSession}
           errorMessage={uploadError}
           themeMode={themeMode}
           resolvedTheme={resolvedTheme}
