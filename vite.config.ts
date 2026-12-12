@@ -6,4 +6,27 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
+  build: {
+    chunkSizeWarningLimit: 900,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'pdfjs',
+              test: /node_modules\/pdfjs-dist/,
+            },
+            {
+              name: 'pdflib',
+              test: /node_modules\/(pdf-lib|@pdf-lib|pako)/,
+            },
+            {
+              name: 'vendor',
+              test: /node_modules\/(react|react-dom|lucide-react)/,
+            },
+          ],
+        },
+      },
+    },
+  },
 });

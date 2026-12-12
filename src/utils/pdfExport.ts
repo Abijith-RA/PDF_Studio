@@ -1,4 +1,5 @@
 import {
+  LineCapStyle,
   PDFDocument,
   StandardFonts,
   degrees,
@@ -240,6 +241,20 @@ function applyPageEdits(
     });
   }
 
+  // 3.5. Translucent Highlights
+  for (const highlight of pageState.highlights) {
+    const pdfRect = screenNormRectToPdfRect(highlight.rect, baseBox, totalRotation);
+    copiedPage.drawRectangle({
+      x: pdfRect.x,
+      y: pdfRect.y,
+      width: pdfRect.width,
+      height: pdfRect.height,
+      color: parseHexColor(highlight.color),
+      opacity: Math.min(0.85, Math.max(0.1, highlight.opacity)),
+      borderWidth: 0,
+    });
+  }
+
   // 4. New Added Text Overlays
   for (const overlay of pageState.texts) {
     drawNormalizedText(
@@ -256,6 +271,36 @@ function applyPageEdits(
       displayDims.height,
       totalRotation,
     );
+  }
+
+  // 4.25. Freehand Drawings
+  for (const drawing of pageState.drawings) {
+    if (drawing.points.length < 2) {
+      continue;
+    }
+    const lineColor = parseHexColor(drawing.color);
+    const thickness = Math.max(0.75, Math.min(24, drawing.strokeWidthPt));
+    for (let i = 1; i < drawing.points.length; i += 1) {
+      const startPt = screenNormToPdfPoint(
+        drawing.points[i - 1].xRatio,
+        drawing.points[i - 1].yRatio,
+        baseBox,
+        totalRotation,
+      );
+      const endPt = screenNormToPdfPoint(
+        drawing.points[i].xRatio,
+        drawing.points[i].yRatio,
+        baseBox,
+        totalRotation,
+      );
+      copiedPage.drawLine({
+        start: startPt,
+        end: endPt,
+        thickness,
+        color: lineColor,
+        lineCap: LineCapStyle.Round,
+      });
+    }
   }
 
   // 4.5. Signature & Image Stamps

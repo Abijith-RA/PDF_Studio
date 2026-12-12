@@ -50,6 +50,20 @@ export interface ImageStamp {
   aspectRatio: number;
 }
 
+export interface HighlightBox {
+  id: string;
+  rect: NormalizedRect;
+  color: string;
+  opacity: number;
+}
+
+export interface FreehandPath {
+  id: string;
+  points: Array<{ xRatio: number; yRatio: number }>;
+  color: string;
+  strokeWidthPt: number;
+}
+
 export interface PageState {
   id: string;
   sourceId: string;
@@ -60,18 +74,29 @@ export interface PageState {
   redactions: RedactionBox[];
   editedTexts: EditedTextItem[];
   stamps: ImageStamp[];
+  highlights: HighlightBox[];
+  drawings: FreehandPath[];
   thumbnailUrl: string;
 }
 
 export type DocumentSnapshot = PageState[];
 
-export type EditorToolMode = 'view' | 'edit-text' | 'crop' | 'text' | 'redact';
+export type EditorToolMode =
+  | 'view'
+  | 'edit-text'
+  | 'crop'
+  | 'text'
+  | 'redact'
+  | 'highlight'
+  | 'draw';
 
 export type SelectedOverlayRef =
   | { kind: 'text'; id: string }
   | { kind: 'redact'; id: string }
   | { kind: 'edited-text'; id: string }
   | { kind: 'stamp'; id: string }
+  | { kind: 'highlight'; id: string }
+  | { kind: 'draw'; id: string }
   | null;
 
 export interface ToastMessage {

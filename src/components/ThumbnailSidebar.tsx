@@ -131,7 +131,9 @@ export function ThumbnailSidebar({
             page.texts.length +
             page.redactions.length +
             page.editedTexts.length +
-            page.stamps.length;
+            page.stamps.length +
+            page.highlights.length +
+            page.drawings.length;
 
           return (
             <div

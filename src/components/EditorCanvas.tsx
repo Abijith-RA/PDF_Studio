@@ -13,10 +13,12 @@ import {
   Bold,
   Check,
   Eraser,
+  Highlighter,
   Info,
   Loader2,
   Minus,
   PenTool,
+  Pencil,
   Pipette,
   Plus,
   RotateCcw,
@@ -29,6 +31,8 @@ import type {
   DetectedTextItem,
   EditedTextItem,
   EditorToolMode,
+  FreehandPath,
+  HighlightBox,
   ImageStamp,
   NormalizedRect,
   PageState,
@@ -58,6 +62,12 @@ interface EditorCanvasProps {
   onResetEditedText: (id: string) => void;
   onUpdateStamp: (id: string, patch: Partial<ImageStamp>) => void;
   onDeleteStamp: (id: string) => void;
+  onAddHighlight: (box: HighlightBox) => void;
+  onUpdateHighlight: (id: string, patch: Partial<HighlightBox>) => void;
+  onDeleteHighlight: (id: string) => void;
+  onAddDrawing: (path: FreehandPath) => void;
+  onDeleteDrawing: (id: string) => void;
+  onZoomDelta: (delta: number) => void;
   onApplyCropCurrent: (crop: NormalizedRect) => void;
   onApplyCropAll: (crop: NormalizedRect) => void;
   onResetCrop: () => void;
@@ -65,7 +75,8 @@ interface EditorCanvasProps {
   onViewportWidthChange: (widthPx: number) => void;
 }
 
-interface DrawRedactState {
+interface DrawBoxState {
+  kind: 'redact' | 'highlight';
   startX: number;
   startY: number;
   currentX: number;
@@ -75,7 +86,7 @@ interface DrawRedactState {
 type DragAction = 'move' | 'nw' | 'ne' | 'se' | 'sw';
 
 interface DragOverlayState {
-  kind: 'text' | 'redact' | 'edited-text' | 'stamp';
+  kind: 'text' | 'redact' | 'edited-text' | 'stamp' | 'highlight';
   action: DragAction;
   id: string;
   startClientX: number;
@@ -131,6 +142,12 @@ export function EditorCanvas({
   onResetEditedText,
   onUpdateStamp,
   onDeleteStamp,
+  onAddHighlight,
+  onUpdateHighlight,
+  onDeleteHighlight,
+  onAddDrawing,
+  onDeleteDrawing,
+  onZoomDelta,
   onApplyCropCurrent,
   onApplyCropAll,
   onResetCrop,
@@ -154,10 +171,19 @@ export function EditorCanvas({
   const [defaultTextSize, setDefaultTextSize] = useState(16);
   const [defaultTextColor, setDefaultTextColor] = useState('#111827');
   const [defaultRedactColor, setDefaultRedactColor] = useState<'#ffffff' | '#000000'>('#ffffff');
+  const [defaultHighlightColor, setDefaultHighlightColor] = useState('#fde047');
+  const [defaultPenColor, setDefaultPenColor] = useState('#2563eb');
+  const [defaultPenWidthPt, setDefaultPenWidthPt] = useState(3);
 
-  const [drawRedact, setDrawRedact] = useState<DrawRedactState | null>(null);
-  const drawRedactRef = useRef<DrawRedactState | null>(null);
-  const isDrawingRedact = drawRedact !== null;
+  const [drawBox, setDrawBox] = useState<DrawBoxState | null>(null);
+  const drawBoxRef = useRef<DrawBoxState | null>(null);
+  const isDrawingBox = drawBox !== null;
+
+  const [activeFreehand, setActiveFreehand] = useState<
+    Array<{ xRatio: number; yRatio: number }> | null
+  >(null);
+  const activeFreehandRef = useRef<Array<{ xRatio: number; yRatio: number }> | null>(null);
+  const isDrawingFreehand = activeFreehand !== null;
 
   const [dragOverlay, setDragOverlay] = useState<DragOverlayState | null>(null);
   const dragOverlayRef = useRef<DragOverlayState | null>(null);
@@ -190,6 +216,26 @@ export function EditorCanvas({
     observer.observe(el);
     return () => observer.disconnect();
   }, [onViewportWidthChange]);
+
+  // Ctrl/Cmd + Mouse Wheel zoom on workspace
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) {
+      return;
+    }
+
+    const handleWheel = (event: WheelEvent): void => {
+      if (!(event.ctrlKey || event.metaKey)) {
+        return;
+      }
+      event.preventDefault();
+      const step = event.deltaY < 0 ? 0.15 : -0.15;
+      onZoomDelta(step);
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [onZoomDelta]);
 
   // Render active PDF page onto high-DPI canvas and extract PDF text runs
   useEffect(() => {
@@ -401,6 +447,15 @@ export function EditorCanvas({
               hRatio: curr.currentHRatio,
             }),
           });
+        } else if (curr.kind === 'highlight') {
+          onUpdateHighlight(curr.id, {
+            rect: clampNormalizedRect({
+              xRatio: curr.currentXRatio,
+              yRatio: curr.currentYRatio,
+              wRatio: curr.currentWRatio,
+              hRatio: curr.currentHRatio,
+            }),
+          });
         } else {
           onUpdateRedaction(curr.id, {
             rect: clampNormalizedRect({
@@ -422,6 +477,7 @@ export function EditorCanvas({
     };
   }, [
     isDraggingOverlay,
+    onUpdateHighlight,
     onUpdateTextOverlay,
     onUpdateRedaction,
     onUpdateStamp,
@@ -429,15 +485,15 @@ export function EditorCanvas({
     pageState.editedTexts,
   ]);
 
-  // Handle drawing new whiteout / redaction rectangle
+  // Handle drawing new whiteout / redaction or highlight rectangle
   useEffect(() => {
-    if (!isDrawingRedact) {
+    if (!isDrawingBox) {
       return;
     }
 
     const handlePointerMove = (event: globalThis.PointerEvent): void => {
       const stage = stageRef.current;
-      const curr = drawRedactRef.current;
+      const curr = drawBoxRef.current;
       if (!stage || !curr) {
         return;
       }
@@ -448,15 +504,15 @@ export function EditorCanvas({
 
       const nx = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
       const ny = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
-      const nextState: DrawRedactState = { ...curr, currentX: nx, currentY: ny };
-      drawRedactRef.current = nextState;
-      setDrawRedact(nextState);
+      const nextState: DrawBoxState = { ...curr, currentX: nx, currentY: ny };
+      drawBoxRef.current = nextState;
+      setDrawBox(nextState);
     };
 
     const handlePointerUp = (): void => {
-      const curr = drawRedactRef.current;
-      drawRedactRef.current = null;
-      setDrawRedact(null);
+      const curr = drawBoxRef.current;
+      drawBoxRef.current = null;
+      setDrawBox(null);
 
       if (!curr) {
         return;
@@ -468,13 +524,24 @@ export function EditorCanvas({
       const hRatio = Math.abs(curr.currentY - curr.startY);
 
       if (wRatio >= 0.01 && hRatio >= 0.01) {
-        const box: RedactionBox = {
-          id: crypto.randomUUID(),
-          rect: clampNormalizedRect({ xRatio, yRatio, wRatio, hRatio }),
-          color: defaultRedactColor,
-        };
-        onAddRedaction(box);
-        onSelectOverlay({ kind: 'redact', id: box.id });
+        if (curr.kind === 'highlight') {
+          const highlight: HighlightBox = {
+            id: crypto.randomUUID(),
+            rect: clampNormalizedRect({ xRatio, yRatio, wRatio, hRatio }),
+            color: defaultHighlightColor,
+            opacity: 0.35,
+          };
+          onAddHighlight(highlight);
+          onSelectOverlay({ kind: 'highlight', id: highlight.id });
+        } else {
+          const box: RedactionBox = {
+            id: crypto.randomUUID(),
+            rect: clampNormalizedRect({ xRatio, yRatio, wRatio, hRatio }),
+            color: defaultRedactColor,
+          };
+          onAddRedaction(box);
+          onSelectOverlay({ kind: 'redact', id: box.id });
+        }
       }
     };
 
@@ -484,7 +551,66 @@ export function EditorCanvas({
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
     };
-  }, [isDrawingRedact, defaultRedactColor, onAddRedaction, onSelectOverlay]);
+  }, [
+    isDrawingBox,
+    defaultHighlightColor,
+    defaultRedactColor,
+    onAddHighlight,
+    onAddRedaction,
+    onSelectOverlay,
+  ]);
+
+  // Handle drawing new freehand ink path
+  useEffect(() => {
+    if (!isDrawingFreehand) {
+      return;
+    }
+
+    const handlePointerMove = (event: globalThis.PointerEvent): void => {
+      const stage = stageRef.current;
+      const curr = activeFreehandRef.current;
+      if (!stage || !curr) {
+        return;
+      }
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return;
+      }
+
+      const nx = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+      const ny = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+      const last = curr[curr.length - 1];
+      if (last && Math.hypot(nx - last.xRatio, ny - last.yRatio) < 0.0025) {
+        return;
+      }
+      const nextPoints = [...curr, { xRatio: nx, yRatio: ny }];
+      activeFreehandRef.current = nextPoints;
+      setActiveFreehand(nextPoints);
+    };
+
+    const handlePointerUp = (): void => {
+      const points = activeFreehandRef.current;
+      activeFreehandRef.current = null;
+      setActiveFreehand(null);
+
+      if (points && points.length >= 2) {
+        const drawing: FreehandPath = {
+          id: crypto.randomUUID(),
+          points,
+          color: defaultPenColor,
+          strokeWidthPt: defaultPenWidthPt,
+        };
+        onAddDrawing(drawing);
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [isDrawingFreehand, defaultPenColor, defaultPenWidthPt, onAddDrawing]);
 
   const sampleCanvasPixelHex = (clientX: number, clientY: number): string | null => {
     const canvas = canvasRef.current;
@@ -664,16 +790,25 @@ export function EditorCanvas({
       return;
     }
 
-    if (toolMode === 'redact') {
+    if (toolMode === 'redact' || toolMode === 'highlight') {
       onSelectOverlay(null);
-      const initialRedact: DrawRedactState = {
+      const initialBox: DrawBoxState = {
+        kind: toolMode === 'highlight' ? 'highlight' : 'redact',
         startX: nx,
         startY: ny,
         currentX: nx,
         currentY: ny,
       };
-      drawRedactRef.current = initialRedact;
-      setDrawRedact(initialRedact);
+      drawBoxRef.current = initialBox;
+      setDrawBox(initialBox);
+      return;
+    }
+
+    if (toolMode === 'draw') {
+      onSelectOverlay(null);
+      const initialPoints = [{ xRatio: nx, yRatio: ny }];
+      activeFreehandRef.current = initialPoints;
+      setActiveFreehand(initialPoints);
     }
   };
 
@@ -697,19 +832,33 @@ export function EditorCanvas({
       ? pageState.stamps.find((s) => s.id === selectedOverlay.id) ?? null
       : null;
 
+  const selectedHighlight =
+    selectedOverlay?.kind === 'highlight'
+      ? pageState.highlights.find((h) => h.id === selectedOverlay.id) ?? null
+      : null;
+
+  const selectedDrawing =
+    selectedOverlay?.kind === 'draw'
+      ? pageState.drawings.find((d) => d.id === selectedOverlay.id) ?? null
+      : null;
+
   const stageCursorClass =
-    isSamplingBg || toolMode === 'redact' || toolMode === 'crop'
+    isSamplingBg ||
+    toolMode === 'redact' ||
+    toolMode === 'crop' ||
+    toolMode === 'highlight' ||
+    toolMode === 'draw'
       ? 'cursor-crosshair-tool'
       : toolMode === 'text'
         ? 'cursor-text-tool'
         : 'cursor-default';
 
-  const previewRedactRect: NormalizedRect | null = drawRedact
+  const previewDrawRect: NormalizedRect | null = drawBox
     ? clampNormalizedRect({
-        xRatio: Math.min(drawRedact.startX, drawRedact.currentX),
-        yRatio: Math.min(drawRedact.startY, drawRedact.currentY),
-        wRatio: Math.abs(drawRedact.currentX - drawRedact.startX),
-        hRatio: Math.abs(drawRedact.currentY - drawRedact.startY),
+        xRatio: Math.min(drawBox.startX, drawBox.currentX),
+        yRatio: Math.min(drawBox.startY, drawBox.currentY),
+        wRatio: Math.abs(drawBox.currentX - drawBox.startX),
+        hRatio: Math.abs(drawBox.currentY - drawBox.startY),
       })
     : null;
 
@@ -739,10 +888,14 @@ export function EditorCanvas({
       {(toolMode === 'edit-text' ||
         toolMode === 'text' ||
         toolMode === 'redact' ||
+        toolMode === 'highlight' ||
+        toolMode === 'draw' ||
         selectedText !== null ||
         selectedRedaction !== null ||
         selectedEditedText !== null ||
-        selectedStamp !== null) && (
+        selectedStamp !== null ||
+        selectedHighlight !== null ||
+        selectedDrawing !== null) && (
         <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-white px-4 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
           {selectedText ? (
             <>
@@ -929,6 +1082,122 @@ export function EditorCanvas({
                 <Trash2 className="h-3.5 w-3.5" />
                 Delete
               </button>
+            </>
+          ) : selectedHighlight ? (
+            <>
+              <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-300">
+                <Highlighter className="h-3.5 w-3.5" />
+                <span className="font-medium">Selected Highlight</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {[
+                  { color: '#fde047', label: 'Yellow' },
+                  { color: '#86efac', label: 'Green' },
+                  { color: '#f9a8d4', label: 'Pink' },
+                  { color: '#93c5fd', label: 'Blue' },
+                ].map((opt) => (
+                  <button
+                    key={opt.color}
+                    type="button"
+                    onClick={() =>
+                      onUpdateHighlight(selectedHighlight.id, { color: opt.color })
+                    }
+                    aria-label={`${opt.label} highlight`}
+                    style={{ backgroundColor: opt.color }}
+                    className={[
+                      'h-5 w-5 rounded-full border-2 transition',
+                      selectedHighlight.color === opt.color
+                        ? 'scale-110 border-blue-600'
+                        : 'border-slate-300 dark:border-slate-700',
+                    ].join(' ')}
+                  />
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => onDeleteHighlight(selectedHighlight.id)}
+                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            </>
+          ) : selectedDrawing ? (
+            <>
+              <div className="flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
+                <Pencil className="h-3.5 w-3.5" />
+                <span className="font-medium">Selected Ink Stroke</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onDeleteDrawing(selectedDrawing.id)}
+                className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            </>
+          ) : toolMode === 'highlight' ? (
+            <>
+              <span className="font-medium text-amber-700 dark:text-amber-300">
+                Drag across text or regions to highlight
+              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-500 dark:text-slate-400">Color:</span>
+                {[
+                  { color: '#fde047', label: 'Yellow' },
+                  { color: '#86efac', label: 'Green' },
+                  { color: '#f9a8d4', label: 'Pink' },
+                  { color: '#93c5fd', label: 'Blue' },
+                ].map((opt) => (
+                  <button
+                    key={opt.color}
+                    type="button"
+                    onClick={() => setDefaultHighlightColor(opt.color)}
+                    aria-label={`${opt.label} highlight`}
+                    style={{ backgroundColor: opt.color }}
+                    className={[
+                      'h-5 w-5 rounded-full border-2 transition',
+                      defaultHighlightColor === opt.color
+                        ? 'scale-110 border-blue-600'
+                        : 'border-slate-300 dark:border-slate-700',
+                    ].join(' ')}
+                  />
+                ))}
+              </div>
+            </>
+          ) : toolMode === 'draw' ? (
+            <>
+              <span className="font-medium text-blue-700 dark:text-blue-300">
+                Click and drag on the page to draw freely
+              </span>
+              <label className="flex items-center gap-1.5">
+                <span className="text-slate-500 dark:text-slate-400">Color</span>
+                <input
+                  type="color"
+                  value={defaultPenColor}
+                  onChange={(e) => setDefaultPenColor(e.target.value)}
+                  className="h-7 w-8 cursor-pointer rounded border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-950"
+                />
+              </label>
+              <div className="flex items-center gap-1">
+                <span className="text-slate-500 dark:text-slate-400">Size:</span>
+                {[2, 3, 5, 8].map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    onClick={() => setDefaultPenWidthPt(w)}
+                    className={[
+                      'rounded-md border px-2 py-0.5 text-[11px] font-medium',
+                      defaultPenWidthPt === w
+                        ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-400 dark:bg-blue-500/20 dark:text-blue-300'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                    ].join(' ')}
+                  >
+                    {w}pt
+                  </button>
+                ))}
+              </div>
             </>
           ) : toolMode === 'edit-text' ? (
             <>
@@ -1304,18 +1573,169 @@ export function EditorCanvas({
             );
           })}
 
-          {/* In-progress Redact Draw Preview */}
-          {previewRedactRect && (
+          {/* In-progress Box Draw Preview (Redact or Highlight) */}
+          {previewDrawRect && (
             <div
               style={{
-                left: `${previewRedactRect.xRatio * 100}%`,
-                top: `${previewRedactRect.yRatio * 100}%`,
-                width: `${previewRedactRect.wRatio * 100}%`,
-                height: `${previewRedactRect.hRatio * 100}%`,
-                backgroundColor: defaultRedactColor,
+                left: `${previewDrawRect.xRatio * 100}%`,
+                top: `${previewDrawRect.yRatio * 100}%`,
+                width: `${previewDrawRect.wRatio * 100}%`,
+                height: `${previewDrawRect.hRatio * 100}%`,
+                backgroundColor:
+                  drawBox?.kind === 'highlight'
+                    ? defaultHighlightColor
+                    : defaultRedactColor,
+                opacity: drawBox?.kind === 'highlight' ? 0.35 : 0.85,
               }}
-              className="pointer-events-none absolute z-20 opacity-85 ring-2 ring-amber-400"
+              className="pointer-events-none absolute z-20 ring-2 ring-blue-500"
             />
+          )}
+
+          {/* 3.5. Translucent Highlight Boxes */}
+          {pageState.highlights.map((hl) => {
+            const isSelected =
+              selectedOverlay?.kind === 'highlight' && selectedOverlay.id === hl.id;
+            const isDraggingThis =
+              dragOverlay?.kind === 'highlight' && dragOverlay.id === hl.id;
+            const leftRatio = isDraggingThis ? dragOverlay.currentXRatio : hl.rect.xRatio;
+            const topRatio = isDraggingThis ? dragOverlay.currentYRatio : hl.rect.yRatio;
+            const widthRatio = isDraggingThis ? dragOverlay.currentWRatio : hl.rect.wRatio;
+            const heightRatio = isDraggingThis ? dragOverlay.currentHRatio : hl.rect.hRatio;
+
+            const startHighlightDrag = (
+              action: DragAction,
+              e: PointerEvent<HTMLDivElement>,
+            ): void => {
+              if (toolMode === 'crop' || toolMode === 'edit-text' || toolMode === 'draw') {
+                return;
+              }
+              e.stopPropagation();
+              onSelectOverlay({ kind: 'highlight', id: hl.id });
+              const initialDrag: DragOverlayState = {
+                kind: 'highlight',
+                action,
+                id: hl.id,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                originXRatio: hl.rect.xRatio,
+                originYRatio: hl.rect.yRatio,
+                originWRatio: hl.rect.wRatio,
+                originHRatio: hl.rect.hRatio,
+                currentXRatio: hl.rect.xRatio,
+                currentYRatio: hl.rect.yRatio,
+                currentWRatio: hl.rect.wRatio,
+                currentHRatio: hl.rect.hRatio,
+              };
+              dragOverlayRef.current = initialDrag;
+              setDragOverlay(initialDrag);
+            };
+
+            const hlHandles: Array<{
+              action: Exclude<DragAction, 'move'>;
+              className: string;
+            }> = [
+              { action: 'nw', className: '-top-1.5 -left-1.5 cursor-nwse-resize' },
+              { action: 'ne', className: '-top-1.5 -right-1.5 cursor-nesw-resize' },
+              { action: 'se', className: '-bottom-1.5 -right-1.5 cursor-nwse-resize' },
+              { action: 'sw', className: '-bottom-1.5 -left-1.5 cursor-nesw-resize' },
+            ];
+
+            return (
+              <div
+                key={hl.id}
+                onPointerDown={(e) => startHighlightDrag('move', e)}
+                style={{
+                  left: `${leftRatio * 100}%`,
+                  top: `${topRatio * 100}%`,
+                  width: `${widthRatio * 100}%`,
+                  height: `${heightRatio * 100}%`,
+                  backgroundColor: hl.color,
+                  opacity: hl.opacity,
+                }}
+                className={[
+                  'cursor-move-item absolute z-[9]',
+                  isSelected
+                    ? 'ring-2 ring-blue-600'
+                    : 'hover:ring-1 hover:ring-blue-500/60',
+                ].join(' ')}
+              >
+                {isSelected &&
+                  toolMode !== 'crop' &&
+                  toolMode !== 'edit-text' &&
+                  hlHandles.map((handle) => (
+                    <div
+                      key={handle.action}
+                      onPointerDown={(e) => startHighlightDrag(handle.action, e)}
+                      className={`absolute h-2.5 w-2.5 rounded-sm border border-white bg-blue-600 shadow ${handle.className}`}
+                    />
+                  ))}
+              </div>
+            );
+          })}
+
+          {/* 4.25. Freehand Ink Drawings SVG Layer */}
+          {(pageState.drawings.length > 0 || activeFreehand !== null) && (
+            <svg
+              width={canvasDims.width}
+              height={canvasDims.height}
+              viewBox={`0 0 ${canvasDims.width} ${canvasDims.height}`}
+              className="pointer-events-none absolute inset-0 z-[11]"
+            >
+              {pageState.drawings.map((drawing) => {
+                const isSelected =
+                  selectedOverlay?.kind === 'draw' &&
+                  selectedOverlay.id === drawing.id;
+                const dPoints = drawing.points
+                  .map(
+                    (pt) =>
+                      `${(pt.xRatio * canvasDims.width).toFixed(1)},${(pt.yRatio * canvasDims.height).toFixed(1)}`,
+                  )
+                  .join(' ');
+
+                return (
+                  <polyline
+                    key={drawing.id}
+                    points={dPoints}
+                    fill="none"
+                    stroke={drawing.color}
+                    strokeWidth={drawing.strokeWidthPt * zoom}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    style={{
+                      pointerEvents:
+                        toolMode === 'view' ? 'stroke' : 'none',
+                      cursor: toolMode === 'view' ? 'pointer' : 'inherit',
+                      filter: isSelected
+                        ? 'drop-shadow(0 0 3px rgba(37, 99, 235, 0.9))'
+                        : undefined,
+                    }}
+                    onPointerDown={(e) => {
+                      if (toolMode !== 'view') {
+                        return;
+                      }
+                      e.stopPropagation();
+                      onSelectOverlay({ kind: 'draw', id: drawing.id });
+                    }}
+                  />
+                );
+              })}
+
+              {activeFreehand && activeFreehand.length >= 2 && (
+                <polyline
+                  points={activeFreehand
+                    .map(
+                      (pt) =>
+                        `${(pt.xRatio * canvasDims.width).toFixed(1)},${(pt.yRatio * canvasDims.height).toFixed(1)}`,
+                    )
+                    .join(' ')}
+                  fill="none"
+                  stroke={defaultPenColor}
+                  strokeWidth={defaultPenWidthPt * zoom}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+            </svg>
           )}
 
           {/* 4. New Added Text Overlays */}

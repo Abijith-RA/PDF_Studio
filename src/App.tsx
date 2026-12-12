@@ -18,6 +18,8 @@ import type {
   DocumentSnapshot,
   EditedTextItem,
   EditorToolMode,
+  FreehandPath,
+  HighlightBox,
   ImageStamp,
   NormalizedRect,
   PageState,
@@ -192,6 +194,8 @@ export function App() {
             redactions: [],
             editedTexts: [],
             stamps: [],
+            highlights: [],
+            drawings: [],
             thumbnailUrl,
           });
         }
@@ -443,6 +447,16 @@ export function App() {
           id: crypto.randomUUID(),
           rect: { ...s.rect },
         })),
+        highlights: targetPage.highlights.map((h) => ({
+          ...h,
+          id: crypto.randomUUID(),
+          rect: { ...h.rect },
+        })),
+        drawings: targetPage.drawings.map((d) => ({
+          ...d,
+          id: crypto.randomUUID(),
+          points: d.points.map((pt) => ({ ...pt })),
+        })),
       };
 
       setPages((prev) => {
@@ -489,6 +503,16 @@ export function App() {
             stamps: page.stamps.map((stamp) => ({
               ...stamp,
               rect: rotateNormalizedRectCW(stamp.rect),
+            })),
+            highlights: page.highlights.map((hl) => ({
+              ...hl,
+              rect: rotateNormalizedRectCW(hl.rect),
+            })),
+            drawings: page.drawings.map((drawing) => ({
+              ...drawing,
+              points: drawing.points.map((pt) =>
+                rotateNormalizedPointCW(pt.xRatio, pt.yRatio),
+              ),
             })),
           };
         }),
@@ -709,6 +733,64 @@ export function App() {
     pushToast('info', `Crop reset on page ${safeActivePageIndex + 1}.`);
   }, [safeActivePageIndex, pushToast, updateActivePage]);
 
+  const handleAddHighlight = useCallback(
+    (box: HighlightBox) => {
+      updateActivePage((page) => ({
+        ...page,
+        highlights: [...page.highlights, box],
+      }));
+    },
+    [updateActivePage],
+  );
+
+  const handleUpdateHighlight = useCallback(
+    (id: string, patch: Partial<HighlightBox>) => {
+      updateActivePage((page) => ({
+        ...page,
+        highlights: page.highlights.map((item) =>
+          item.id === id ? { ...item, ...patch } : item,
+        ),
+      }));
+    },
+    [updateActivePage],
+  );
+
+  const handleDeleteHighlight = useCallback(
+    (id: string) => {
+      updateActivePage((page) => ({
+        ...page,
+        highlights: page.highlights.filter((item) => item.id !== id),
+      }));
+      setSelectedOverlay((curr) =>
+        curr?.kind === 'highlight' && curr.id === id ? null : curr,
+      );
+    },
+    [updateActivePage],
+  );
+
+  const handleAddDrawing = useCallback(
+    (path: FreehandPath) => {
+      updateActivePage((page) => ({
+        ...page,
+        drawings: [...page.drawings, path],
+      }));
+    },
+    [updateActivePage],
+  );
+
+  const handleDeleteDrawing = useCallback(
+    (id: string) => {
+      updateActivePage((page) => ({
+        ...page,
+        drawings: page.drawings.filter((item) => item.id !== id),
+      }));
+      setSelectedOverlay((curr) =>
+        curr?.kind === 'draw' && curr.id === id ? null : curr,
+      );
+    },
+    [updateActivePage],
+  );
+
   // Zoom controls
   const handleZoomIn = useCallback(() => {
     setZoom((prev) => Math.min(3, Number((prev + 0.2).toFixed(2))));
@@ -716,6 +798,12 @@ export function App() {
 
   const handleZoomOut = useCallback(() => {
     setZoom((prev) => Math.max(0.3, Number((prev - 0.2).toFixed(2))));
+  }, []);
+
+  const handleZoomDelta = useCallback((delta: number) => {
+    setZoom((prev) =>
+      Math.min(3, Math.max(0.3, Number((prev + delta).toFixed(2)))),
+    );
   }, []);
 
   const handleZoomFit = useCallback(() => {
@@ -797,13 +885,32 @@ export function App() {
     }
   }, [outputFilename, pages, pushToast, sourceBytesMap]);
 
-  // Global keyboard shortcuts (Ctrl+Z / Ctrl+Y / Delete)
+  // Global keyboard shortcuts (Ctrl+Z / Ctrl+Y / Ctrl+S / Escape / Delete)
   useEffect(() => {
     if (!activePdfDoc) {
       return;
     }
 
     const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        if (isExtractModalOpen) {
+          setIsExtractModalOpen(false);
+          return;
+        }
+        if (isSignatureModalOpen) {
+          setIsSignatureModalOpen(false);
+          return;
+        }
+        if (selectedOverlay !== null) {
+          setSelectedOverlay(null);
+          return;
+        }
+        if (toolMode !== 'view') {
+          setToolMode('view');
+        }
+        return;
+      }
+
       const target = event.target as HTMLElement | null;
       const isEditingInput =
         target?.tagName === 'INPUT' ||
@@ -815,6 +922,12 @@ export function App() {
       }
 
       const modKey = event.ctrlKey || event.metaKey;
+      if (modKey && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        void handleExport();
+        return;
+      }
+
       if (modKey && event.key.toLowerCase() === 'z') {
         event.preventDefault();
         if (event.shiftKey) {
@@ -842,6 +955,10 @@ export function App() {
           handleDeleteRedaction(selectedOverlay.id);
         } else if (selectedOverlay.kind === 'stamp') {
           handleDeleteStamp(selectedOverlay.id);
+        } else if (selectedOverlay.kind === 'highlight') {
+          handleDeleteHighlight(selectedOverlay.id);
+        } else if (selectedOverlay.kind === 'draw') {
+          handleDeleteDrawing(selectedOverlay.id);
         } else {
           handleResetEditedText(selectedOverlay.id);
           setSelectedOverlay(null);
@@ -853,12 +970,18 @@ export function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     activePdfDoc,
+    handleDeleteDrawing,
+    handleDeleteHighlight,
     handleDeleteRedaction,
     handleDeleteStamp,
     handleDeleteTextOverlay,
+    handleExport,
     handleResetEditedText,
+    isExtractModalOpen,
+    isSignatureModalOpen,
     redo,
     selectedOverlay,
+    toolMode,
     undo,
   ]);
 
@@ -950,6 +1073,12 @@ export function App() {
               onResetEditedText={handleResetEditedText}
               onUpdateStamp={handleUpdateStamp}
               onDeleteStamp={handleDeleteStamp}
+              onAddHighlight={handleAddHighlight}
+              onUpdateHighlight={handleUpdateHighlight}
+              onDeleteHighlight={handleDeleteHighlight}
+              onAddDrawing={handleAddDrawing}
+              onDeleteDrawing={handleDeleteDrawing}
+              onZoomDelta={handleZoomDelta}
               onApplyCropCurrent={handleApplyCropCurrent}
               onApplyCropAll={handleApplyCropAll}
               onResetCrop={handleResetCrop}

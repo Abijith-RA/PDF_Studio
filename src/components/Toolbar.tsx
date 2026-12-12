@@ -5,10 +5,12 @@ import {
   FilePlus,
   FilePlus2,
   FileText,
+  Highlighter,
   Loader2,
   Maximize2,
   MousePointer2,
   PenTool,
+  Pencil,
   Redo2,
   Scissors,
   TextCursorInput,
@@ -83,6 +85,8 @@ export function Toolbar({
     { mode: 'edit-text', label: 'Edit Text', icon: TextCursorInput },
     { mode: 'crop', label: 'Crop', icon: Crop },
     { mode: 'text', label: 'Add Text', icon: Type },
+    { mode: 'highlight', label: 'Highlight', icon: Highlighter },
+    { mode: 'draw', label: 'Draw', icon: Pencil },
     { mode: 'redact', label: 'Whiteout', icon: Eraser },
   ];
 
