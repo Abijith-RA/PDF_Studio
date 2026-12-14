@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -15,7 +16,12 @@ import {
 } from 'pdfjs-dist';
 import type { TextContent } from 'pdfjs-dist/types/src/display/api';
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Bold,
+  BoxSelect,
   Check,
   Eraser,
   Highlighter,
@@ -47,6 +53,16 @@ import type {
 } from '../types/pdf';
 import { extractPageTextItems } from '../utils/pdfTextExtractor';
 import { clampNormalizedRect } from '../utils/pdfValidation';
+import {
+  applyDeltaToSelection,
+  cloneGroupSelection,
+  collectItemsInMarquee,
+  countGroupSelection,
+  createEmptyGroupSelection,
+  deleteGroupSelectionItems,
+  mergeGroupSelections,
+  type GroupSelectionState,
+} from '../utils/groupSelection';
 import { CropOverlay } from './CropOverlay';
 
 interface EditorCanvasProps {
@@ -79,14 +95,23 @@ interface EditorCanvasProps {
   onResetCrop: () => void;
   onPageDimensionsChange: (widthPt: number, heightPt: number) => void;
   onViewportWidthChange: (widthPx: number) => void;
+  onBatchUpdatePage: (updater: (page: PageState) => PageState) => void;
 }
 
 interface DrawBoxState {
-  kind: 'redact' | 'highlight';
+  kind: 'redact' | 'highlight' | 'select-group';
   startX: number;
   startY: number;
   currentX: number;
   currentY: number;
+  additive?: boolean;
+}
+
+interface GroupDragState {
+  startClientX: number;
+  startClientY: number;
+  dxRatio: number;
+  dyRatio: number;
 }
 
 type DragAction = 'move' | 'nw' | 'ne' | 'se' | 'sw';
@@ -212,6 +237,7 @@ export function EditorCanvas({
   onResetCrop,
   onPageDimensionsChange,
   onViewportWidthChange,
+  onBatchUpdatePage,
 }: EditorCanvasProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -250,6 +276,44 @@ export function EditorCanvas({
   const [dragOverlay, setDragOverlay] = useState<DragOverlayState | null>(null);
   const dragOverlayRef = useRef<DragOverlayState | null>(null);
   const isDraggingOverlay = dragOverlay !== null;
+
+  const [groupSelectionState, setGroupSelectionState] = useState<{
+    pageId: string;
+    selection: GroupSelectionState;
+  }>(() => ({
+    pageId: pageState.id,
+    selection: createEmptyGroupSelection(),
+  }));
+
+  const groupSelection =
+    groupSelectionState.pageId === pageState.id
+      ? groupSelectionState.selection
+      : createEmptyGroupSelection();
+
+  const setGroupSelection = useCallback(
+    (
+      updater:
+        | GroupSelectionState
+        | ((prev: GroupSelectionState) => GroupSelectionState),
+    ): void => {
+      setGroupSelectionState((curr) => {
+        const base =
+          curr.pageId === pageState.id
+            ? curr.selection
+            : createEmptyGroupSelection();
+        const nextSelection =
+          typeof updater === 'function' ? updater(base) : updater;
+        return { pageId: pageState.id, selection: nextSelection };
+      });
+    },
+    [pageState.id],
+  );
+  const [groupDrag, setGroupDrag] = useState<GroupDragState | null>(null);
+  const groupDragRef = useRef<GroupDragState | null>(null);
+  const isDraggingGroup = groupDrag !== null;
+  const [touchGroupBoxMode, setTouchGroupBoxMode] = useState(false);
+
+  const groupCount = countGroupSelection(groupSelection);
 
   const renderKey = `${pageState.originalIndex}-${pageState.rotation}-${zoom}`;
   const hasExtractedCurrentRender = extractedForKey === renderKey;
@@ -329,7 +393,9 @@ export function EditorCanvas({
         setPageBaseDims({ widthPt: baseViewport.width, heightPt: baseViewport.height });
         onPageDimensionsChange(baseViewport.width, baseViewport.height);
 
-        const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        const maxDpr =
+          typeof window !== 'undefined' && window.innerWidth < 768 ? 1.75 : 2.0;
+        const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
         const cssWidth = Math.max(1, Math.floor(viewport.width));
         const cssHeight = Math.max(1, Math.floor(viewport.height));
 
@@ -623,6 +689,57 @@ export function EditorCanvas({
       const hRatio = Math.abs(curr.currentY - curr.startY);
 
       if (wRatio >= 0.01 && hRatio >= 0.01) {
+        if (curr.kind === 'select-group') {
+          const marqueeRect = clampNormalizedRect({
+            xRatio,
+            yRatio,
+            wRatio,
+            hRatio,
+          });
+          const found = collectItemsInMarquee(
+            marqueeRect,
+            pageState,
+            detectedTextItems,
+            pageBaseDims.heightPt,
+          );
+          const nextSel = curr.additive
+            ? mergeGroupSelections(groupSelection, found)
+            : found;
+          const totalFound = countGroupSelection(nextSel);
+
+          if (totalFound === 0) {
+            if (!curr.additive) {
+              setGroupSelection(createEmptyGroupSelection());
+              onSelectOverlay(null);
+            }
+          } else if (
+            totalFound === 1 &&
+            nextSel.detectedIds.size === 0
+          ) {
+            setGroupSelection(createEmptyGroupSelection());
+            if (nextSel.editedTextIds.size === 1) {
+              const id = Array.from(nextSel.editedTextIds)[0];
+              onSelectOverlay({ kind: 'edited-text', id });
+            } else if (nextSel.textIds.size === 1) {
+              const id = Array.from(nextSel.textIds)[0];
+              onSelectOverlay({ kind: 'text', id });
+            } else if (nextSel.redactIds.size === 1) {
+              const id = Array.from(nextSel.redactIds)[0];
+              onSelectOverlay({ kind: 'redact', id });
+            } else if (nextSel.highlightIds.size === 1) {
+              const id = Array.from(nextSel.highlightIds)[0];
+              onSelectOverlay({ kind: 'highlight', id });
+            } else if (nextSel.stampIds.size === 1) {
+              const id = Array.from(nextSel.stampIds)[0];
+              onSelectOverlay({ kind: 'stamp', id });
+            }
+          } else {
+            onSelectOverlay(null);
+            setGroupSelection(nextSel);
+          }
+          return;
+        }
+
         if (curr.kind === 'highlight') {
           const highlight: HighlightBox = {
             id: crypto.randomUUID(),
@@ -654,10 +771,194 @@ export function EditorCanvas({
     isDrawingBox,
     defaultHighlightColor,
     defaultRedactColor,
+    detectedTextItems,
+    groupSelection,
     onAddHighlight,
     onAddRedaction,
     onSelectOverlay,
+    pageBaseDims.heightPt,
+    pageState,
+    setGroupSelection,
   ]);
+
+  // Handle dragging an entire selected group smoothly (commit once on pointerup)
+  useEffect(() => {
+    if (!isDraggingGroup) {
+      return;
+    }
+
+    const handlePointerMove = (event: globalThis.PointerEvent): void => {
+      const stage = stageRef.current;
+      const curr = groupDragRef.current;
+      if (!stage || !curr) {
+        return;
+      }
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return;
+      }
+
+      const dxRatio = (event.clientX - curr.startClientX) / rect.width;
+      const dyRatio = (event.clientY - curr.startClientY) / rect.height;
+      const nextState: GroupDragState = { ...curr, dxRatio, dyRatio };
+      groupDragRef.current = nextState;
+      setGroupDrag(nextState);
+    };
+
+    const handlePointerUp = (): void => {
+      const curr = groupDragRef.current;
+      groupDragRef.current = null;
+      setGroupDrag(null);
+      if (!curr) {
+        return;
+      }
+
+      if (Math.abs(curr.dxRatio) > 0.0008 || Math.abs(curr.dyRatio) > 0.0008) {
+        let resultingSel: GroupSelectionState | null = null;
+        onBatchUpdatePage((prevPage) => {
+          const { nextPage, nextGroupSel } = applyDeltaToSelection(
+            prevPage,
+            groupSelection,
+            detectedTextItems,
+            curr.dxRatio,
+            curr.dyRatio,
+          );
+          resultingSel = nextGroupSel;
+          return nextPage;
+        });
+        if (resultingSel) {
+          setGroupSelection(resultingSel);
+        }
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [
+    detectedTextItems,
+    groupSelection,
+    isDraggingGroup,
+    onBatchUpdatePage,
+    setGroupSelection,
+  ]);
+
+  const nudgeSelectionBy = (deltaXPx: number, deltaYPx: number): void => {
+    const dxRatio = deltaXPx / Math.max(1, canvasDims.width);
+    const dyRatio = deltaYPx / Math.max(1, canvasDims.height);
+
+    if (groupCount > 0) {
+      let resultingSel: GroupSelectionState | null = null;
+      onBatchUpdatePage((prevPage) => {
+        const { nextPage, nextGroupSel } = applyDeltaToSelection(
+          prevPage,
+          groupSelection,
+          detectedTextItems,
+          dxRatio,
+          dyRatio,
+        );
+        resultingSel = nextGroupSel;
+        return nextPage;
+      });
+      if (resultingSel) {
+        setGroupSelection(resultingSel);
+      }
+      return;
+    }
+
+    if (!selectedOverlay || selectedOverlay.kind === 'draw') {
+      return;
+    }
+
+    const singleSel = createEmptyGroupSelection();
+    if (selectedOverlay.kind === 'text') {
+      singleSel.textIds.add(selectedOverlay.id);
+    } else if (selectedOverlay.kind === 'edited-text') {
+      singleSel.editedTextIds.add(selectedOverlay.id);
+    } else if (selectedOverlay.kind === 'redact') {
+      singleSel.redactIds.add(selectedOverlay.id);
+    } else if (selectedOverlay.kind === 'highlight') {
+      singleSel.highlightIds.add(selectedOverlay.id);
+    } else if (selectedOverlay.kind === 'stamp') {
+      singleSel.stampIds.add(selectedOverlay.id);
+    }
+
+    onBatchUpdatePage((prevPage) => {
+      const { nextPage } = applyDeltaToSelection(
+        prevPage,
+        singleSel,
+        detectedTextItems,
+        dxRatio,
+        dyRatio,
+      );
+      return nextPage;
+    });
+  };
+
+  // Keyboard Arrow nudging & Group Delete / Escape
+  useEffect(() => {
+    const hasSelection = groupCount > 0 || (selectedOverlay !== null && selectedOverlay.kind !== 'draw');
+    if (!hasSelection && !activeEditDraft) {
+      return;
+    }
+
+    const handleCanvasKeyDown = (event: KeyboardEvent): void => {
+      const target = event.target as HTMLElement | null;
+      const isTyping =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable;
+
+      if (event.key === 'Escape') {
+        if (activeEditDraft) {
+          event.stopPropagation();
+          setEditDraft(null);
+          setIsSamplingBg(false);
+          return;
+        }
+        if (groupCount > 0) {
+          event.stopPropagation();
+          setGroupSelection(createEmptyGroupSelection());
+          return;
+        }
+      }
+
+      if (isTyping) {
+        return;
+      }
+
+      if ((event.key === 'Delete' || event.key === 'Backspace') && groupCount > 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        onBatchUpdatePage((prevPage) =>
+          deleteGroupSelectionItems(prevPage, groupSelection, detectedTextItems),
+        );
+        setGroupSelection(createEmptyGroupSelection());
+        return;
+      }
+
+      const stepPx = event.shiftKey ? 10 : 2;
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        nudgeSelectionBy(-stepPx, 0);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        nudgeSelectionBy(stepPx, 0);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        nudgeSelectionBy(0, -stepPx);
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        nudgeSelectionBy(0, stepPx);
+      }
+    };
+
+    window.addEventListener('keydown', handleCanvasKeyDown);
+    return () => window.removeEventListener('keydown', handleCanvasKeyDown);
+  });
 
   // Handle drawing new freehand ink path
   useEffect(() => {
@@ -865,6 +1166,21 @@ export function EditorCanvas({
 
     if (toolMode === 'view') {
       onSelectOverlay(null);
+      if (!event.shiftKey) {
+        setGroupSelection(createEmptyGroupSelection());
+      }
+      if (event.pointerType === 'mouse' || touchGroupBoxMode) {
+        const initialBox: DrawBoxState = {
+          kind: 'select-group',
+          startX: nx,
+          startY: ny,
+          currentX: nx,
+          currentY: ny,
+          additive: event.shiftKey,
+        };
+        drawBoxRef.current = initialBox;
+        setDrawBox(initialBox);
+      }
       return;
     }
 
@@ -1033,13 +1349,105 @@ export function EditorCanvas({
     toolMode === 'redact' ||
     toolMode === 'crop' ||
     (toolMode === 'highlight' && highlightSubMode === 'box') ||
-    toolMode === 'draw'
+    toolMode === 'draw' ||
+    (toolMode === 'view' && touchGroupBoxMode)
       ? 'cursor-crosshair-tool touch-none'
-      : dragOverlay !== null
+      : dragOverlay !== null || isDraggingGroup
         ? 'touch-none cursor-grabbing'
         : toolMode === 'text' || isTextHighlightActive
           ? 'cursor-text-tool'
           : 'cursor-default';
+
+  const startGroupDrag = (event: PointerEvent<HTMLElement>): void => {
+    event.stopPropagation();
+    const initial: GroupDragState = {
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      dxRatio: 0,
+      dyRatio: 0,
+    };
+    groupDragRef.current = initial;
+    setGroupDrag(initial);
+  };
+
+  const toggleItemInGroup = (
+    kind:
+      | 'detected'
+      | 'edited-text'
+      | 'text'
+      | 'redact'
+      | 'highlight'
+      | 'stamp',
+    id: string,
+  ): void => {
+    onSelectOverlay(null);
+    setGroupSelection((prev) => {
+      const next = cloneGroupSelection(prev);
+      const targetSet =
+        kind === 'detected'
+          ? next.detectedIds
+          : kind === 'edited-text'
+            ? next.editedTextIds
+            : kind === 'text'
+              ? next.textIds
+              : kind === 'redact'
+                ? next.redactIds
+                : kind === 'highlight'
+                  ? next.highlightIds
+                  : next.stampIds;
+      if (targetSet.has(id)) {
+        targetSet.delete(id);
+      } else {
+        targetSet.add(id);
+      }
+      return next;
+    });
+  };
+
+  const renderNudgeButtons = () => (
+    <div
+      role="group"
+      aria-label="Move selection"
+      className="flex items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950"
+    >
+      <button
+        type="button"
+        onClick={() => nudgeSelectionBy(-3, 0)}
+        title="Move left (Left Arrow)"
+        aria-label="Move left"
+        className="rounded p-2 text-slate-600 hover:bg-white hover:text-slate-900 active:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800 md:p-1"
+      >
+        <ArrowLeft className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        onClick={() => nudgeSelectionBy(0, -3)}
+        title="Move up (Up Arrow)"
+        aria-label="Move up"
+        className="rounded p-2 text-slate-600 hover:bg-white hover:text-slate-900 active:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800 md:p-1"
+      >
+        <ArrowUp className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        onClick={() => nudgeSelectionBy(0, 3)}
+        title="Move down (Down Arrow)"
+        aria-label="Move down"
+        className="rounded p-2 text-slate-600 hover:bg-white hover:text-slate-900 active:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800 md:p-1"
+      >
+        <ArrowDown className="h-3.5 w-3.5" />
+      </button>
+      <button
+        type="button"
+        onClick={() => nudgeSelectionBy(3, 0)}
+        title="Move right (Right Arrow)"
+        aria-label="Move right"
+        className="rounded p-2 text-slate-600 hover:bg-white hover:text-slate-900 active:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800 md:p-1"
+      >
+        <ArrowRight className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
 
   const previewDrawRect: NormalizedRect | null = drawBox
     ? clampNormalizedRect({
@@ -1060,32 +1468,222 @@ export function EditorCanvas({
     hasExtractedCurrentRender &&
     detectedTextItems.length === 0;
 
-  // Popover placement relative to clicked text block
-  const popoverTopPct = activeEditDraft
-    ? activeEditDraft.originalRect.yRatio > 0.65
-      ? Math.max(4, (activeEditDraft.originalRect.yRatio - 0.32) * 100)
-      : Math.min(82, (activeEditDraft.originalRect.yRatio + activeEditDraft.originalRect.hRatio) * 100 + 1.5)
-    : 0;
-  const popoverLeftPct = activeEditDraft
-    ? Math.min(58, Math.max(2, activeEditDraft.originalRect.xRatio * 100))
-    : 0;
-
   return (
     <div className="relative flex flex-1 flex-col overflow-hidden">
       {/* Contextual Sub-Toolbar */}
-      {(toolMode === 'edit-text' ||
+      {(toolMode === 'view' ||
+        (toolMode === 'edit-text' && (activeEditDraft !== null || showScannedNotice)) ||
         toolMode === 'text' ||
         toolMode === 'redact' ||
         toolMode === 'highlight' ||
         toolMode === 'draw' ||
+        groupCount > 0 ||
         selectedText !== null ||
         selectedRedaction !== null ||
         selectedEditedText !== null ||
         selectedStamp !== null ||
         selectedHighlight !== null ||
         selectedDrawing !== null) && (
-        <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-white px-4 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
-          {selectedText ? (
+        <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200 sm:px-4">
+          {activeEditDraft ? (
+            <>
+              <div className="flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
+                <TextCursorInput className="h-3.5 w-3.5" />
+                <span className="font-semibold">Edit Text</span>
+              </div>
+
+              <input
+                type="text"
+                value={activeEditDraft.newText}
+                onChange={(e) =>
+                  setEditDraft((prev) =>
+                    prev ? { ...prev, newText: e.target.value } : null,
+                  )
+                }
+                aria-label="Edit PDF text"
+                placeholder="Type replacement text..."
+                className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-base text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white md:hidden"
+              />
+
+              <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditDraft((prev) =>
+                      prev
+                        ? { ...prev, fontSizePt: Math.max(6, prev.fontSizePt - 1) }
+                        : null,
+                    )
+                  }
+                  aria-label="Decrease font size"
+                  className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <Minus className="h-3 w-3" />
+                </button>
+                <span className="min-w-[2.4rem] text-center font-medium tabular-nums">
+                  {activeEditDraft.fontSizePt}pt
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditDraft((prev) =>
+                      prev
+                        ? { ...prev, fontSizePt: Math.min(144, prev.fontSizePt + 1) }
+                        : null,
+                    )
+                  }
+                  aria-label="Increase font size"
+                  className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
+              </div>
+
+              <label
+                title="Text color"
+                className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1 dark:border-slate-700 dark:bg-slate-950"
+              >
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Text
+                </span>
+                <input
+                  type="color"
+                  value={activeEditDraft.color}
+                  onChange={(e) =>
+                    setEditDraft((prev) =>
+                      prev ? { ...prev, color: e.target.value } : null,
+                    )
+                  }
+                  aria-label="Replacement text color"
+                  className="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
+                />
+              </label>
+
+              <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1 dark:border-slate-700 dark:bg-slate-950">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Patch
+                </span>
+                <input
+                  type="color"
+                  value={activeEditDraft.bgColor}
+                  onChange={(e) =>
+                    setEditDraft((prev) =>
+                      prev ? { ...prev, bgColor: e.target.value } : null,
+                    )
+                  }
+                  aria-label="Background cover patch color"
+                  className="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
+                />
+                <button
+                  type="button"
+                  onClick={() => setIsSamplingBg((prev) => !prev)}
+                  aria-pressed={isSamplingBg}
+                  title="Sample background color from page"
+                  className={[
+                    'rounded p-1 transition',
+                    isSamplingBg
+                      ? 'bg-blue-600 text-white'
+                      : 'text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white',
+                  ].join(' ')}
+                >
+                  <Pipette className="h-3 w-3" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setEditDraft((prev) =>
+                    prev ? { ...prev, isBold: !prev.isBold } : null,
+                  )
+                }
+                aria-pressed={activeEditDraft.isBold}
+                title="Toggle Bold"
+                className={[
+                  'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition',
+                  activeEditDraft.isBold
+                    ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-500/20 dark:text-blue-200'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                ].join(' ')}
+              >
+                <Bold className="h-3 w-3" />
+              </button>
+
+              <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleDeleteOriginalText}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Delete
+                </button>
+                {activeEditDraft.hasExistingEdit && (
+                  <button
+                    type="button"
+                    onClick={handleResetDraftToOriginal}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Reset
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditDraft(null);
+                    setIsSamplingBg(false);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  <X className="h-3 w-3" />
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyEditDraft}
+                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1 text-[11px] font-semibold text-white shadow-2xs transition hover:bg-blue-700"
+                >
+                  <Check className="h-3 w-3" />
+                  Apply
+                </button>
+              </div>
+            </>
+          ) : groupCount > 0 ? (
+            <>
+              <div className="flex items-center gap-1.5 font-semibold text-blue-600 dark:text-blue-400">
+                <BoxSelect className="h-3.5 w-3.5" />
+                <span>{groupCount} selected</span>
+              </div>
+              {renderNudgeButtons()}
+              <span className="hidden text-slate-500 dark:text-slate-400 sm:inline">
+                Drag or press Arrow keys to move group (Shift + Arrow for fast)
+              </span>
+              <div className="ml-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBatchUpdatePage((prevPage) =>
+                      deleteGroupSelectionItems(prevPage, groupSelection, detectedTextItems),
+                    );
+                    setGroupSelection(createEmptyGroupSelection());
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete ({groupCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGroupSelection(createEmptyGroupSelection())}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Clear
+                </button>
+              </div>
+            </>
+          ) : selectedText ? (
             <>
               <div className="flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
                 <Type className="h-3.5 w-3.5" />
@@ -1099,7 +1697,7 @@ export function EditorCanvas({
                 }
                 aria-label="Overlay text content"
                 placeholder="Enter text..."
-                className="w-48 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400 sm:w-64"
+                className="w-48 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-base text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400 sm:w-64 md:text-xs"
               />
               <label className="flex items-center gap-1.5">
                 <span className="text-slate-500 dark:text-slate-400">Size</span>
@@ -1148,6 +1746,7 @@ export function EditorCanvas({
                 <Bold className="h-3.5 w-3.5" />
                 Bold
               </button>
+              {renderNudgeButtons()}
               <button
                 type="button"
                 onClick={() => onDeleteTextOverlay(selectedText.id)}
@@ -1194,6 +1793,7 @@ export function EditorCanvas({
                   Black Redact
                 </button>
               </div>
+              {renderNudgeButtons()}
               <button
                 type="button"
                 onClick={() => onDeleteRedaction(selectedRedaction.id)}
@@ -1228,6 +1828,7 @@ export function EditorCanvas({
               >
                 Edit Content
               </button>
+              {renderNudgeButtons()}
               <button
                 type="button"
                 onClick={() => {
@@ -1253,6 +1854,7 @@ export function EditorCanvas({
               <span className="text-slate-500 dark:text-slate-400">
                 Drag to move or use corner handles to resize
               </span>
+              {renderNudgeButtons()}
               <button
                 type="button"
                 onClick={() => onDeleteStamp(selectedStamp.id)}
@@ -1407,40 +2009,22 @@ export function EditorCanvas({
               </div>
             </>
           ) : toolMode === 'edit-text' ? (
-            <>
-              <div className="flex items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 px-2.5 py-0.5 font-medium text-blue-700 ring-1 ring-blue-200 dark:bg-blue-500/15 dark:text-blue-300 dark:ring-blue-500/30">
-                  <TextCursorInput className="h-3.5 w-3.5" />
-                  Click any existing text on the page to edit or remove it.
+            showScannedNotice ? (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                <Info className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>
+                  Scanned or image-only page detected (no embedded text). Use{' '}
+                  <strong>Whiteout + Add Text</strong> instead.
                 </span>
-                {hasExtractedCurrentRender && detectedTextItems.length > 0 && (
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {detectedTextItems.length} text block
-                    {detectedTextItems.length === 1 ? '' : 's'} detected
-                    {pageState.editedTexts.length > 0
-                      ? ` • ${pageState.editedTexts.length} edited`
-                      : ''}
-                  </span>
-                )}
+                <button
+                  type="button"
+                  onClick={() => onChangeToolMode('redact')}
+                  className="rounded bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700"
+                >
+                  Switch to Whiteout
+                </button>
               </div>
-
-              {showScannedNotice && (
-                <div className="ml-auto flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
-                  <Info className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <span>
-                    Scanned or image-only page detected (no embedded text). Use{' '}
-                    <strong>Whiteout + Add Text</strong> instead.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onChangeToolMode('redact')}
-                    className="rounded bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700"
-                  >
-                    Switch to Whiteout
-                  </button>
-                </div>
-              )}
-            </>
+            ) : null
           ) : toolMode === 'text' ? (
             <>
               <span className="font-medium text-blue-700 dark:text-blue-300">
@@ -1473,32 +2057,56 @@ export function EditorCanvas({
               </label>
             </>
           ) : (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setDefaultRedactColor('#ffffff')}
-                className={[
-                  'rounded-md border px-2.5 py-1 text-xs',
-                  defaultRedactColor === '#ffffff'
-                    ? 'border-blue-600 bg-white font-medium text-slate-900 ring-1 ring-blue-600/30 dark:border-blue-400'
-                    : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
-                ].join(' ')}
-              >
-                Whiteout
-              </button>
-              <button
-                type="button"
-                onClick={() => setDefaultRedactColor('#000000')}
-                className={[
-                  'rounded-md border px-2.5 py-1 text-xs',
-                  defaultRedactColor === '#000000'
-                    ? 'border-blue-600 bg-black font-medium text-white ring-1 ring-blue-600/30 dark:border-blue-400'
-                    : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
-                ].join(' ')}
-              >
-                Black Redact
-              </button>
-            </div>
+            <>
+              {toolMode === 'view' ? (
+                <div className="flex w-full flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTouchGroupBoxMode((prev) => !prev)}
+                    aria-pressed={touchGroupBoxMode}
+                    className={[
+                      'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition md:hidden',
+                      touchGroupBoxMode
+                        ? 'border-blue-600 bg-blue-600 text-white'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200',
+                    ].join(' ')}
+                  >
+                    <BoxSelect className="h-3.5 w-3.5" />
+                    {touchGroupBoxMode ? 'Box Select: ON' : 'Select Group Box'}
+                  </button>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Drag a box to select a group • Click text to nudge with Arrow keys • Double-click to edit inline
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDefaultRedactColor('#ffffff')}
+                    className={[
+                      'rounded-md border px-2.5 py-1 text-xs',
+                      defaultRedactColor === '#ffffff'
+                        ? 'border-blue-600 bg-white font-medium text-slate-900 ring-1 ring-blue-600/30 dark:border-blue-400'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                    ].join(' ')}
+                  >
+                    Whiteout
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDefaultRedactColor('#000000')}
+                    className={[
+                      'rounded-md border px-2.5 py-1 text-xs',
+                      defaultRedactColor === '#000000'
+                        ? 'border-blue-600 bg-black font-medium text-white ring-1 ring-blue-600/30 dark:border-blue-400'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
+                    ].join(' ')}
+                  >
+                    Black Redact
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -1540,18 +2148,20 @@ export function EditorCanvas({
           {pageState.editedTexts.map((edited) => {
             const isActiveDraftTarget =
               activeEditDraft?.detectedId === edited.id;
+            const isInGroup = groupSelection.editedTextIds.has(edited.id);
             const isSelected =
-              selectedOverlay?.kind === 'edited-text' &&
-              selectedOverlay.id === edited.id;
+              isInGroup ||
+              (selectedOverlay?.kind === 'edited-text' &&
+                selectedOverlay.id === edited.id);
             const isDraggingThis =
               dragOverlay?.kind === 'edited-text' &&
               dragOverlay.id === edited.id;
-            const textLeftRatio = isDraggingThis
-              ? dragOverlay.currentXRatio
-              : edited.xRatio;
-            const textTopRatio = isDraggingThis
-              ? dragOverlay.currentYRatio
-              : edited.yRatio;
+            const groupDx = isInGroup && groupDrag ? groupDrag.dxRatio : 0;
+            const groupDy = isInGroup && groupDrag ? groupDrag.dyRatio : 0;
+            const textLeftRatio =
+              (isDraggingThis ? dragOverlay.currentXRatio : edited.xRatio) + groupDx;
+            const textTopRatio =
+              (isDraggingThis ? dragOverlay.currentYRatio : edited.yRatio) + groupDy;
 
             return (
               <div key={`patch-${edited.id}`}>
@@ -1574,91 +2184,198 @@ export function EditorCanvas({
                   ].join(' ')}
                 />
 
-                {/* Replacement Text (draggable in Select/View mode) */}
-                {!edited.isDeleted && edited.newText.trim().length > 0 && (
-                  <div
-                    onPointerDown={(e) => {
-                      if (toolMode !== 'view') {
-                        return;
-                      }
-                      e.stopPropagation();
-                      onSelectOverlay({ kind: 'edited-text', id: edited.id });
-                      const initialDrag: DragOverlayState = {
-                        kind: 'edited-text',
-                        action: 'move',
-                        id: edited.id,
-                        startClientX: e.clientX,
-                        startClientY: e.clientY,
-                        originXRatio: edited.xRatio,
-                        originYRatio: edited.yRatio,
-                        originWRatio: 0,
-                        originHRatio: 0,
-                        currentXRatio: edited.xRatio,
-                        currentYRatio: edited.yRatio,
-                        currentWRatio: 0,
-                        currentHRatio: 0,
-                      };
-                      dragOverlayRef.current = initialDrag;
-                      setDragOverlay(initialDrag);
-                    }}
-                    style={{
-                      left: `${textLeftRatio * 100}%`,
-                      top: `${textTopRatio * 100}%`,
-                      fontSize: `${edited.fontSizeRatio * canvasDims.height}px`,
-                      lineHeight: 1.1,
-                      color: edited.color,
-                      fontWeight: edited.isBold ? 700 : 400,
-                      fontFamily: 'Helvetica, Arial, sans-serif',
-                    }}
-                    className={[
-                      'absolute z-[6] select-none whitespace-pre rounded px-0.5',
-                      toolMode === 'view'
-                        ? isSelected
-                          ? 'cursor-move-item bg-blue-500/10 ring-2 ring-blue-600'
-                          : 'cursor-move-item hover:ring-1 hover:ring-blue-500/70'
-                        : 'pointer-events-none',
-                    ].join(' ')}
-                  >
-                    {edited.newText}
-                  </div>
-                )}
+                {/* Replacement Text (draggable in Select/View mode, hidden while inline-editing) */}
+                {!isActiveDraftTarget &&
+                  !edited.isDeleted &&
+                  edited.newText.trim().length > 0 && (
+                    <div
+                      onPointerDown={(e) => {
+                        if (toolMode !== 'view') {
+                          return;
+                        }
+                        if (e.shiftKey) {
+                          e.stopPropagation();
+                          toggleItemInGroup('edited-text', edited.id);
+                          return;
+                        }
+                        if (isInGroup && groupCount > 1) {
+                          startGroupDrag(e);
+                          return;
+                        }
+                        e.stopPropagation();
+                        setGroupSelection(createEmptyGroupSelection());
+                        onSelectOverlay({ kind: 'edited-text', id: edited.id });
+                        const initialDrag: DragOverlayState = {
+                          kind: 'edited-text',
+                          action: 'move',
+                          id: edited.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          originXRatio: edited.xRatio,
+                          originYRatio: edited.yRatio,
+                          originWRatio: 0,
+                          originHRatio: 0,
+                          currentXRatio: edited.xRatio,
+                          currentYRatio: edited.yRatio,
+                          currentWRatio: 0,
+                          currentHRatio: 0,
+                        };
+                        dragOverlayRef.current = initialDrag;
+                        setDragOverlay(initialDrag);
+                      }}
+                      onDoubleClick={(e) => {
+                        if (toolMode !== 'view') {
+                          return;
+                        }
+                        e.stopPropagation();
+                        const detected = detectedTextItems.find(
+                          (d) => d.id === edited.id,
+                        );
+                        onChangeToolMode('edit-text');
+                        onSelectOverlay(null);
+                        setGroupSelection(createEmptyGroupSelection());
+                        if (detected) {
+                          openDetectedTextEditor(detected);
+                        }
+                      }}
+                      style={{
+                        left: `${textLeftRatio * 100}%`,
+                        top: `${textTopRatio * 100}%`,
+                        fontSize: `${edited.fontSizeRatio * canvasDims.height}px`,
+                        lineHeight: 1.1,
+                        color: edited.color,
+                        fontWeight: edited.isBold ? 700 : 400,
+                        fontFamily: 'Helvetica, Arial, sans-serif',
+                      }}
+                      className={[
+                        'absolute z-[6] select-none whitespace-pre rounded px-0.5',
+                        toolMode === 'view'
+                          ? isSelected
+                            ? 'cursor-move-item bg-blue-500/10 ring-2 ring-blue-600'
+                            : 'cursor-move-item hover:ring-1 hover:ring-blue-500/70'
+                          : 'pointer-events-none',
+                      ].join(' ')}
+                    >
+                      {edited.newText}
+                    </div>
+                  )}
               </div>
             );
           })}
 
-          {/* Interactive Hitboxes for Detected PDF Text Runs in 'edit-text' Mode */}
-          {toolMode === 'edit-text' &&
+          {/* Interactive Hitboxes for Detected PDF Text Runs in 'edit-text' & 'view' Modes */}
+          {(toolMode === 'edit-text' || toolMode === 'view') &&
             !isSamplingBg &&
             detectedTextItems.map((item) => {
               const isEdited = editedTextMap.has(item.id);
               const isDraftTarget = activeEditDraft?.detectedId === item.id;
+              const isInGroup = groupSelection.detectedIds.has(item.id);
+
+              if (toolMode === 'view' && isEdited) {
+                return null;
+              }
+
+              const dragOffsetX = isInGroup && groupDrag ? groupDrag.dxRatio : 0;
+              const dragOffsetY = isInGroup && groupDrag ? groupDrag.dyRatio : 0;
 
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openDetectedTextEditor(item);
-                  }}
-                  title={`Click to edit: "${item.originalText}"`}
-                  aria-label={`Edit PDF text: ${item.originalText}`}
-                  style={{
-                    left: `${item.rect.xRatio * 100}%`,
-                    top: `${item.rect.yRatio * 100}%`,
-                    width: `${item.rect.wRatio * 100}%`,
-                    height: `${item.rect.hRatio * 100}%`,
-                  }}
-                  className={[
-                    'cursor-text-tool absolute z-[8] rounded-[2px] transition-colors focus:outline-none',
-                    isDraftTarget
-                      ? 'bg-blue-500/15 outline-2 outline-blue-600'
-                      : isEdited
-                        ? 'hover:bg-emerald-500/10 hover:outline-1 hover:outline-dashed hover:outline-emerald-600'
-                        : 'hover:bg-blue-500/10 hover:outline-1 hover:outline-dashed hover:outline-blue-500',
-                  ].join(' ')}
-                />
+                <div key={item.id}>
+                  {toolMode === 'view' && isInGroup && groupDrag && (
+                    <>
+                      <div
+                        style={{
+                          left: `calc(${item.rect.xRatio * 100}% - 2px)`,
+                          top: `calc(${item.rect.yRatio * 100}% - 2px)`,
+                          width: `calc(${item.rect.wRatio * 100}% + 4px)`,
+                          height: `calc(${item.rect.hRatio * 100}% + 4px)`,
+                          backgroundColor: item.sampledBgHex,
+                        }}
+                        className="pointer-events-none absolute z-[7]"
+                      />
+                      <div
+                        style={{
+                          left: `${(item.rect.xRatio + dragOffsetX) * 100}%`,
+                          top: `${(item.rect.yRatio + dragOffsetY) * 100}%`,
+                          fontSize: `${item.fontSizeRatio * canvasDims.height}px`,
+                          lineHeight: 1.1,
+                          fontFamily: 'Helvetica, Arial, sans-serif',
+                        }}
+                        className="pointer-events-none absolute z-[9] whitespace-pre font-normal text-slate-900 ring-1 ring-blue-600"
+                      >
+                        {item.originalText}
+                      </div>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      if (toolMode === 'edit-text') {
+                        e.stopPropagation();
+                        return;
+                      }
+                      if (e.shiftKey) {
+                        e.stopPropagation();
+                        toggleItemInGroup('detected', item.id);
+                        return;
+                      }
+                      if (isInGroup) {
+                        startGroupDrag(e);
+                        return;
+                      }
+                      e.stopPropagation();
+                      onSelectOverlay(null);
+                      const nextSel = createEmptyGroupSelection();
+                      nextSel.detectedIds.add(item.id);
+                      setGroupSelection(nextSel);
+                      const initial: GroupDragState = {
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        dxRatio: 0,
+                        dyRatio: 0,
+                      };
+                      groupDragRef.current = initial;
+                      setGroupDrag(initial);
+                    }}
+                    onClick={(e) => {
+                      if (toolMode === 'edit-text') {
+                        e.stopPropagation();
+                        openDetectedTextEditor(item);
+                      }
+                    }}
+                    onDoubleClick={(e) => {
+                      if (toolMode === 'view') {
+                        e.stopPropagation();
+                        setGroupSelection(createEmptyGroupSelection());
+                        onChangeToolMode('edit-text');
+                        openDetectedTextEditor(item);
+                      }
+                    }}
+                    title={
+                      toolMode === 'edit-text'
+                        ? `Click to edit inline: "${item.originalText}"`
+                        : 'Click/drag to move • Shift+Click for group • Double-click to edit'
+                    }
+                    aria-label={`PDF text: ${item.originalText}`}
+                    style={{
+                      left: `${item.rect.xRatio * 100}%`,
+                      top: `${item.rect.yRatio * 100}%`,
+                      width: `${item.rect.wRatio * 100}%`,
+                      height: `${item.rect.hRatio * 100}%`,
+                    }}
+                    className={[
+                      'absolute z-[8] rounded-[2px] transition-colors focus:outline-none',
+                      toolMode === 'edit-text' ? 'cursor-text-tool' : 'cursor-move-item',
+                      isDraftTarget
+                        ? 'pointer-events-none'
+                        : isInGroup
+                          ? 'bg-blue-500/15 ring-2 ring-blue-600'
+                          : isEdited
+                            ? 'hover:bg-emerald-500/10 hover:outline-1 hover:outline-dashed hover:outline-emerald-600'
+                            : 'hover:bg-blue-500/10 hover:outline-1 hover:outline-dashed hover:outline-blue-500',
+                    ].join(' ')}
+                  />
+                </div>
               );
             })}
 
@@ -1705,12 +2422,18 @@ export function EditorCanvas({
 
           {/* 3. User Redaction / Whiteout Rectangles */}
           {pageState.redactions.map((box) => {
+            const isInGroup = groupSelection.redactIds.has(box.id);
             const isSelected =
-              selectedOverlay?.kind === 'redact' && selectedOverlay.id === box.id;
+              isInGroup ||
+              (selectedOverlay?.kind === 'redact' && selectedOverlay.id === box.id);
             const isDraggingThis =
               dragOverlay?.kind === 'redact' && dragOverlay.id === box.id;
-            const leftRatio = isDraggingThis ? dragOverlay.currentXRatio : box.rect.xRatio;
-            const topRatio = isDraggingThis ? dragOverlay.currentYRatio : box.rect.yRatio;
+            const groupDx = isInGroup && groupDrag ? groupDrag.dxRatio : 0;
+            const groupDy = isInGroup && groupDrag ? groupDrag.dyRatio : 0;
+            const leftRatio =
+              (isDraggingThis ? dragOverlay.currentXRatio : box.rect.xRatio) + groupDx;
+            const topRatio =
+              (isDraggingThis ? dragOverlay.currentYRatio : box.rect.yRatio) + groupDy;
             const widthRatio = isDraggingThis ? dragOverlay.currentWRatio : box.rect.wRatio;
             const heightRatio = isDraggingThis ? dragOverlay.currentHRatio : box.rect.hRatio;
 
@@ -1721,7 +2444,17 @@ export function EditorCanvas({
               if (toolMode === 'crop' || toolMode === 'edit-text') {
                 return;
               }
+              if (e.shiftKey && action === 'move') {
+                e.stopPropagation();
+                toggleItemInGroup('redact', box.id);
+                return;
+              }
+              if (isInGroup && groupCount > 1 && action === 'move') {
+                startGroupDrag(e);
+                return;
+              }
               e.stopPropagation();
+              setGroupSelection(createEmptyGroupSelection());
               onSelectOverlay({ kind: 'redact', id: box.id });
               const initialDrag: DragOverlayState = {
                 kind: 'redact',
@@ -1746,10 +2479,10 @@ export function EditorCanvas({
               action: Exclude<DragAction, 'move'>;
               className: string;
             }> = [
-              { action: 'nw', className: '-top-1.5 -left-1.5 cursor-nwse-resize' },
-              { action: 'ne', className: '-top-1.5 -right-1.5 cursor-nesw-resize' },
-              { action: 'se', className: '-bottom-1.5 -right-1.5 cursor-nwse-resize' },
-              { action: 'sw', className: '-bottom-1.5 -left-1.5 cursor-nesw-resize' },
+              { action: 'nw', className: '-top-2 -left-2 cursor-nwse-resize md:-top-1.5 md:-left-1.5' },
+              { action: 'ne', className: '-top-2 -right-2 cursor-nesw-resize md:-top-1.5 md:-right-1.5' },
+              { action: 'se', className: '-bottom-2 -right-2 cursor-nwse-resize md:-bottom-1.5 md:-right-1.5' },
+              { action: 'sw', className: '-bottom-2 -left-2 cursor-nesw-resize md:-bottom-1.5 md:-left-1.5' },
             ];
 
             return (
@@ -1777,14 +2510,14 @@ export function EditorCanvas({
                     <div
                       key={handle.action}
                       onPointerDown={(e) => startRedactDrag(handle.action, e)}
-                      className={`absolute h-2.5 w-2.5 rounded-sm border border-white bg-blue-600 shadow ${handle.className}`}
+                      className={`absolute h-4 w-4 rounded-sm border border-white bg-blue-600 shadow md:h-2.5 md:w-2.5 ${handle.className}`}
                     />
                   ))}
               </div>
             );
           })}
 
-          {/* In-progress Box Draw Preview (Redact or Highlight) */}
+          {/* In-progress Box Draw Preview (Redact, Highlight, or Marquee Group Selection) */}
           {previewDrawRect && (
             <div
               style={{
@@ -1793,23 +2526,40 @@ export function EditorCanvas({
                 width: `${previewDrawRect.wRatio * 100}%`,
                 height: `${previewDrawRect.hRatio * 100}%`,
                 backgroundColor:
-                  drawBox?.kind === 'highlight'
-                    ? defaultHighlightColor
-                    : defaultRedactColor,
-                opacity: drawBox?.kind === 'highlight' ? 0.35 : 0.85,
+                  drawBox?.kind === 'select-group'
+                    ? 'rgba(37, 99, 235, 0.12)'
+                    : drawBox?.kind === 'highlight'
+                      ? defaultHighlightColor
+                      : defaultRedactColor,
+                opacity:
+                  drawBox?.kind === 'select-group'
+                    ? 1
+                    : drawBox?.kind === 'highlight'
+                      ? 0.35
+                      : 0.85,
               }}
-              className="pointer-events-none absolute z-20 ring-2 ring-blue-500"
+              className={
+                drawBox?.kind === 'select-group'
+                  ? 'pointer-events-none absolute z-20 rounded-xs border border-dashed border-blue-600'
+                  : 'pointer-events-none absolute z-20 ring-2 ring-blue-500'
+              }
             />
           )}
 
           {/* 3.5. Translucent Highlight Boxes */}
           {pageState.highlights.map((hl) => {
+            const isInGroup = groupSelection.highlightIds.has(hl.id);
             const isSelected =
-              selectedOverlay?.kind === 'highlight' && selectedOverlay.id === hl.id;
+              isInGroup ||
+              (selectedOverlay?.kind === 'highlight' && selectedOverlay.id === hl.id);
             const isDraggingThis =
               dragOverlay?.kind === 'highlight' && dragOverlay.id === hl.id;
-            const leftRatio = isDraggingThis ? dragOverlay.currentXRatio : hl.rect.xRatio;
-            const topRatio = isDraggingThis ? dragOverlay.currentYRatio : hl.rect.yRatio;
+            const groupDx = isInGroup && groupDrag ? groupDrag.dxRatio : 0;
+            const groupDy = isInGroup && groupDrag ? groupDrag.dyRatio : 0;
+            const leftRatio =
+              (isDraggingThis ? dragOverlay.currentXRatio : hl.rect.xRatio) + groupDx;
+            const topRatio =
+              (isDraggingThis ? dragOverlay.currentYRatio : hl.rect.yRatio) + groupDy;
             const widthRatio = isDraggingThis ? dragOverlay.currentWRatio : hl.rect.wRatio;
             const heightRatio = isDraggingThis ? dragOverlay.currentHRatio : hl.rect.hRatio;
 
@@ -1820,7 +2570,17 @@ export function EditorCanvas({
               if (toolMode === 'crop' || toolMode === 'edit-text' || toolMode === 'draw') {
                 return;
               }
+              if (e.shiftKey && action === 'move') {
+                e.stopPropagation();
+                toggleItemInGroup('highlight', hl.id);
+                return;
+              }
+              if (isInGroup && groupCount > 1 && action === 'move') {
+                startGroupDrag(e);
+                return;
+              }
               e.stopPropagation();
+              setGroupSelection(createEmptyGroupSelection());
               onSelectOverlay({ kind: 'highlight', id: hl.id });
               const initialDrag: DragOverlayState = {
                 kind: 'highlight',
@@ -1845,10 +2605,10 @@ export function EditorCanvas({
               action: Exclude<DragAction, 'move'>;
               className: string;
             }> = [
-              { action: 'nw', className: '-top-1.5 -left-1.5 cursor-nwse-resize' },
-              { action: 'ne', className: '-top-1.5 -right-1.5 cursor-nesw-resize' },
-              { action: 'se', className: '-bottom-1.5 -right-1.5 cursor-nwse-resize' },
-              { action: 'sw', className: '-bottom-1.5 -left-1.5 cursor-nesw-resize' },
+              { action: 'nw', className: '-top-2 -left-2 cursor-nwse-resize md:-top-1.5 md:-left-1.5' },
+              { action: 'ne', className: '-top-2 -right-2 cursor-nesw-resize md:-top-1.5 md:-right-1.5' },
+              { action: 'se', className: '-bottom-2 -right-2 cursor-nwse-resize md:-bottom-1.5 md:-right-1.5' },
+              { action: 'sw', className: '-bottom-2 -left-2 cursor-nesw-resize md:-bottom-1.5 md:-left-1.5' },
             ];
 
             return (
@@ -1877,7 +2637,7 @@ export function EditorCanvas({
                     <div
                       key={handle.action}
                       onPointerDown={(e) => startHighlightDrag(handle.action, e)}
-                      className={`absolute h-2.5 w-2.5 rounded-sm border border-white bg-blue-600 shadow ${handle.className}`}
+                      className={`absolute h-4 w-4 rounded-sm border border-white bg-blue-600 shadow md:h-2.5 md:w-2.5 ${handle.className}`}
                     />
                   ))}
               </div>
@@ -1951,12 +2711,18 @@ export function EditorCanvas({
 
           {/* 4. New Added Text Overlays */}
           {pageState.texts.map((overlay) => {
+            const isInGroup = groupSelection.textIds.has(overlay.id);
             const isSelected =
-              selectedOverlay?.kind === 'text' && selectedOverlay.id === overlay.id;
+              isInGroup ||
+              (selectedOverlay?.kind === 'text' && selectedOverlay.id === overlay.id);
             const isDraggingThis =
               dragOverlay?.kind === 'text' && dragOverlay.id === overlay.id;
-            const leftRatio = isDraggingThis ? dragOverlay.currentXRatio : overlay.xRatio;
-            const topRatio = isDraggingThis ? dragOverlay.currentYRatio : overlay.yRatio;
+            const groupDx = isInGroup && groupDrag ? groupDrag.dxRatio : 0;
+            const groupDy = isInGroup && groupDrag ? groupDrag.dyRatio : 0;
+            const leftRatio =
+              (isDraggingThis ? dragOverlay.currentXRatio : overlay.xRatio) + groupDx;
+            const topRatio =
+              (isDraggingThis ? dragOverlay.currentYRatio : overlay.yRatio) + groupDy;
 
             return (
               <div
@@ -1965,7 +2731,17 @@ export function EditorCanvas({
                   if (toolMode === 'crop' || toolMode === 'edit-text') {
                     return;
                   }
+                  if (e.shiftKey) {
+                    e.stopPropagation();
+                    toggleItemInGroup('text', overlay.id);
+                    return;
+                  }
+                  if (isInGroup && groupCount > 1) {
+                    startGroupDrag(e);
+                    return;
+                  }
                   e.stopPropagation();
+                  setGroupSelection(createEmptyGroupSelection());
                   onSelectOverlay({ kind: 'text', id: overlay.id });
                   const initialDrag: DragOverlayState = {
                     kind: 'text',
@@ -2008,12 +2784,18 @@ export function EditorCanvas({
 
           {/* 4.5. Signature & Image Stamps */}
           {pageState.stamps.map((stamp) => {
+            const isInGroup = groupSelection.stampIds.has(stamp.id);
             const isSelected =
-              selectedOverlay?.kind === 'stamp' && selectedOverlay.id === stamp.id;
+              isInGroup ||
+              (selectedOverlay?.kind === 'stamp' && selectedOverlay.id === stamp.id);
             const isDraggingThis =
               dragOverlay?.kind === 'stamp' && dragOverlay.id === stamp.id;
-            const leftRatio = isDraggingThis ? dragOverlay.currentXRatio : stamp.rect.xRatio;
-            const topRatio = isDraggingThis ? dragOverlay.currentYRatio : stamp.rect.yRatio;
+            const groupDx = isInGroup && groupDrag ? groupDrag.dxRatio : 0;
+            const groupDy = isInGroup && groupDrag ? groupDrag.dyRatio : 0;
+            const leftRatio =
+              (isDraggingThis ? dragOverlay.currentXRatio : stamp.rect.xRatio) + groupDx;
+            const topRatio =
+              (isDraggingThis ? dragOverlay.currentYRatio : stamp.rect.yRatio) + groupDy;
             const widthRatio = isDraggingThis ? dragOverlay.currentWRatio : stamp.rect.wRatio;
             const heightRatio = isDraggingThis ? dragOverlay.currentHRatio : stamp.rect.hRatio;
 
@@ -2024,7 +2806,17 @@ export function EditorCanvas({
               if (toolMode === 'crop' || toolMode === 'edit-text') {
                 return;
               }
+              if (e.shiftKey && action === 'move') {
+                e.stopPropagation();
+                toggleItemInGroup('stamp', stamp.id);
+                return;
+              }
+              if (isInGroup && groupCount > 1 && action === 'move') {
+                startGroupDrag(e);
+                return;
+              }
               e.stopPropagation();
+              setGroupSelection(createEmptyGroupSelection());
               onSelectOverlay({ kind: 'stamp', id: stamp.id });
               const initialDrag: DragOverlayState = {
                 kind: 'stamp',
@@ -2049,10 +2841,10 @@ export function EditorCanvas({
               action: Exclude<DragAction, 'move'>;
               className: string;
             }> = [
-              { action: 'nw', className: '-top-1.5 -left-1.5 cursor-nwse-resize' },
-              { action: 'ne', className: '-top-1.5 -right-1.5 cursor-nesw-resize' },
-              { action: 'se', className: '-bottom-1.5 -right-1.5 cursor-nwse-resize' },
-              { action: 'sw', className: '-bottom-1.5 -left-1.5 cursor-nesw-resize' },
+              { action: 'nw', className: '-top-2 -left-2 cursor-nwse-resize md:-top-1.5 md:-left-1.5' },
+              { action: 'ne', className: '-top-2 -right-2 cursor-nesw-resize md:-top-1.5 md:-right-1.5' },
+              { action: 'se', className: '-bottom-2 -right-2 cursor-nwse-resize md:-bottom-1.5 md:-right-1.5' },
+              { action: 'sw', className: '-bottom-2 -left-2 cursor-nesw-resize md:-bottom-1.5 md:-left-1.5' },
             ];
 
             return (
@@ -2085,207 +2877,62 @@ export function EditorCanvas({
                     <div
                       key={handle.action}
                       onPointerDown={(e) => startStampDrag(handle.action, e)}
-                      className={`absolute h-2.5 w-2.5 rounded-sm border border-white bg-blue-600 shadow ${handle.className}`}
+                      className={`absolute h-4 w-4 rounded-sm border border-white bg-blue-600 shadow md:h-2.5 md:w-2.5 ${handle.className}`}
                     />
                   ))}
               </div>
             );
           })}
 
-          {/* Floating Popover for Inline Existing PDF Text Editing */}
+          {/* True On-PDF Inline Text Editor (covers old text & types directly on page without floating modal) */}
           {activeEditDraft && (
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              style={{
-                top: `${popoverTopPct}%`,
-                left: `${popoverLeftPct}%`,
-              }}
-              className="absolute z-30 w-80 max-w-[92vw] rounded-2xl border border-slate-200 bg-white p-3.5 text-xs text-slate-800 shadow-2xl dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            >
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white">
-                  <TextCursorInput className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                  <span>Edit PDF Text</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditDraft(null);
-                    setIsSamplingBg(false);
-                  }}
-                  aria-label="Close text editor"
-                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
+            <>
+              <div
+                style={{
+                  left: `calc(${activeEditDraft.originalRect.xRatio * 100}% - 2px)`,
+                  top: `calc(${activeEditDraft.originalRect.yRatio * 100}% - 2px)`,
+                  width: `calc(${activeEditDraft.originalRect.wRatio * 100}% + 4px)`,
+                  height: `calc(${activeEditDraft.originalRect.hRatio * 100}% + 4px)`,
+                  backgroundColor: activeEditDraft.bgColor,
+                }}
+                className="pointer-events-none absolute z-[19]"
+              />
               <textarea
-                rows={2}
                 autoFocus
+                rows={Math.max(1, activeEditDraft.newText.split('\n').length)}
                 value={activeEditDraft.newText}
+                onPointerDown={(e) => e.stopPropagation()}
                 onChange={(e) =>
                   setEditDraft((prev) =>
                     prev ? { ...prev, newText: e.target.value } : null,
                   )
                 }
-                aria-label="Replacement text"
-                placeholder="Enter replacement text (or leave empty to delete)..."
-                className="w-full resize-none rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400 dark:focus:bg-slate-950"
-              />
-
-              <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                {/* Font Size - / + */}
-                <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEditDraft((prev) =>
-                        prev
-                          ? { ...prev, fontSizePt: Math.max(6, prev.fontSizePt - 1) }
-                          : null,
-                      )
-                    }
-                    aria-label="Decrease font size"
-                    className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                  >
-                    <Minus className="h-3 w-3" />
-                  </button>
-                  <span className="min-w-[2.5rem] text-center font-medium tabular-nums">
-                    {activeEditDraft.fontSizePt}pt
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEditDraft((prev) =>
-                        prev
-                          ? { ...prev, fontSizePt: Math.min(144, prev.fontSizePt + 1) }
-                          : null,
-                      )
-                    }
-                    aria-label="Increase font size"
-                    className="rounded p-1 text-slate-600 hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-                  >
-                    <Plus className="h-3 w-3" />
-                  </button>
-                </div>
-
-                {/* Text Color */}
-                <label
-                  title="Text color"
-                  className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1 dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Text
-                  </span>
-                  <input
-                    type="color"
-                    value={activeEditDraft.color}
-                    onChange={(e) =>
-                      setEditDraft((prev) =>
-                        prev ? { ...prev, color: e.target.value } : null,
-                      )
-                    }
-                    aria-label="Replacement text color"
-                    className="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
-                  />
-                </label>
-
-                {/* Background Patch Color + Eyedropper */}
-                <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1 dark:border-slate-700 dark:bg-slate-950">
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Patch
-                  </span>
-                  <input
-                    type="color"
-                    value={activeEditDraft.bgColor}
-                    onChange={(e) =>
-                      setEditDraft((prev) =>
-                        prev ? { ...prev, bgColor: e.target.value } : null,
-                      )
-                    }
-                    aria-label="Background cover patch color"
-                    className="h-5 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setIsSamplingBg((prev) => !prev)}
-                    aria-pressed={isSamplingBg}
-                    title={
-                      isSamplingBg
-                        ? 'Click anywhere on the PDF page to sample background color'
-                        : 'Sample background color from page'
-                    }
-                    className={[
-                      'rounded p-1 transition',
-                      isSamplingBg
-                        ? 'bg-blue-600 text-white'
-                        : 'text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white',
-                    ].join(' ')}
-                  >
-                    <Pipette className="h-3 w-3" />
-                  </button>
-                </div>
-
-                {/* Bold Toggle */}
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEditDraft((prev) =>
-                      prev ? { ...prev, isBold: !prev.isBold } : null,
-                    )
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    handleApplyEditDraft();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditDraft(null);
+                    setIsSamplingBg(false);
                   }
-                  aria-pressed={activeEditDraft.isBold}
-                  title="Toggle Bold"
-                  className={[
-                    'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition',
-                    activeEditDraft.isBold
-                      ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-500/20 dark:text-blue-200'
-                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300',
-                  ].join(' ')}
-                >
-                  <Bold className="h-3 w-3" />
-                </button>
-              </div>
-
-              {isSamplingBg && (
-                <p className="mt-1.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
-                  Click any background pixel on the page to sample its color...
-                </p>
-              )}
-
-              <div className="mt-3 flex items-center justify-between gap-1.5 border-t border-slate-100 pt-2.5 dark:border-slate-800">
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={handleDeleteOriginalText}
-                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    Delete Text
-                  </button>
-                  {activeEditDraft.hasExistingEdit && (
-                    <button
-                      type="button"
-                      onClick={handleResetDraftToOriginal}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      Reset
-                    </button>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleApplyEditDraft}
-                  className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1 text-[11px] font-semibold text-white shadow-2xs transition hover:bg-blue-700"
-                >
-                  <Check className="h-3 w-3" />
-                  Apply
-                </button>
-              </div>
-            </div>
+                }}
+                aria-label="Edit PDF text directly on page"
+                style={{
+                  left: `${activeEditDraft.xRatio * 100}%`,
+                  top: `${activeEditDraft.yRatio * 100}%`,
+                  minWidth: `${Math.max(activeEditDraft.originalRect.wRatio * 100, 14)}%`,
+                  maxWidth: `${Math.max(20, (1 - activeEditDraft.xRatio) * 100 - 2)}%`,
+                  fontSize: `${activeEditDraft.fontSizePt * zoom}px`,
+                  lineHeight: 1.15,
+                  color: activeEditDraft.color,
+                  backgroundColor: activeEditDraft.bgColor,
+                  fontWeight: activeEditDraft.isBold ? 700 : 400,
+                  fontFamily: 'Helvetica, Arial, sans-serif',
+                }}
+                className="absolute z-30 resize-none overflow-hidden rounded-[2px] px-0.5 py-0 outline-2 outline-blue-600 focus:outline-2 focus:outline-blue-600"
+              />
+            </>
           )}
 
           {/* Interactive 8-handle Crop Overlay */}
@@ -2304,6 +2951,30 @@ export function EditorCanvas({
           )}
         </div>
       </div>
+      {/* Floating Mobile Quick-Zoom Pill (easy one-thumb zoom) */}
+      {toolMode !== 'crop' && (
+        <div className="fixed bottom-20 right-3 z-20 flex items-center gap-0.5 rounded-full border border-slate-200/90 bg-white/95 p-1 shadow-lg backdrop-blur-sm dark:border-slate-700 dark:bg-slate-900/95 md:hidden">
+          <button
+            type="button"
+            onClick={() => onZoomDelta(-0.2)}
+            aria-label="Zoom out"
+            className="rounded-full p-1.5 text-slate-700 active:bg-slate-100 dark:text-slate-200 dark:active:bg-slate-800"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <span className="min-w-[2.4rem] text-center text-[11px] font-semibold tabular-nums text-slate-700 dark:text-slate-200">
+            {Math.round(zoom * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => onZoomDelta(0.2)}
+            aria-label="Zoom in"
+            className="rounded-full p-1.5 text-slate-700 active:bg-slate-100 dark:text-slate-200 dark:active:bg-slate-800"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

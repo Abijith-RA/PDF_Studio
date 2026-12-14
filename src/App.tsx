@@ -11,7 +11,7 @@ import { ExtractModal } from './components/ExtractModal';
 import { ReportModal } from './components/ReportModal';
 import { SignatureModal } from './components/SignatureModal';
 import { ThumbnailSidebar } from './components/ThumbnailSidebar';
-import { Toolbar } from './components/Toolbar';
+import { MobileToolDock, Toolbar } from './components/Toolbar';
 import { TwoSidePreview } from './components/TwoSidePreview';
 import { UploadDropzone } from './components/UploadDropzone';
 import { useHistory } from './hooks/useHistory';
@@ -60,7 +60,8 @@ import {
   acquireTabSessionLock,
   clearTabSession,
   restoreTabSession,
-  saveTabSession,
+  saveTabMeta,
+  saveTabSources,
   sweepClosedTabSessions,
 } from './utils/tabSessionStore';
 
@@ -545,30 +546,46 @@ export function App() {
   const activePage = pages[safeActivePageIndex] ?? null;
   const activePdfDoc = activePage ? sourcePdfDocs[activePage.sourceId] ?? null : null;
 
-  // Debounced encrypted save to tab-scoped session store (survives reload, gone on tab close)
+  // Save raw PDF source bytes only when sources change (upload / merge / blank page)
   useEffect(() => {
     const tabId = tabIdRef.current;
     if (
       !hasHydratedSessionRef.current ||
       !tabId ||
-      pages.length === 0 ||
       Object.keys(sourceBytesMap).length === 0
     ) {
       return;
     }
 
     const timer = window.setTimeout(() => {
-      void saveTabSession(tabId, {
+      void saveTabSources(tabId, sourceBytesMap);
+    }, 250);
+
+    return () => window.clearTimeout(timer);
+  }, [sourceBytesMap]);
+
+  // Debounced lightweight metadata save on page/overlay edits (zero lag on phones)
+  useEffect(() => {
+    const tabId = tabIdRef.current;
+    if (
+      !hasHydratedSessionRef.current ||
+      !tabId ||
+      pages.length === 0
+    ) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void saveTabMeta(tabId, {
         pages,
-        sources: sourceBytesMap,
         activePageIndex: safeActivePageIndex,
         zoom,
         outputFilename,
       });
-    }, 300);
+    }, 800);
 
     return () => window.clearTimeout(timer);
-  }, [pages, sourceBytesMap, safeActivePageIndex, zoom, outputFilename]);
+  }, [pages, safeActivePageIndex, zoom, outputFilename]);
 
   const updateActivePage = useCallback(
     (updater: (page: PageState) => PageState) => {
@@ -1440,6 +1457,16 @@ export function App() {
             onCycleTheme={cycleTheme}
             pageCount={pages.length}
             activePageNumber={safeActivePageIndex + 1}
+            onPrevPage={() => {
+              setActivePageIndex((curr) => Math.max(0, curr - 1));
+              setSelectedOverlay(null);
+            }}
+            onNextPage={() => {
+              setActivePageIndex((curr) =>
+                Math.min(Math.max(0, pages.length - 1), curr + 1),
+              );
+              setSelectedOverlay(null);
+            }}
             onOpenMobileSidebar={() => setIsMobileSidebarOpen(true)}
             isTwoSidePreview={isTwoSidePreview}
             onToggleTwoSidePreview={() => {
@@ -1523,9 +1550,24 @@ export function App() {
                 onResetCrop={handleResetCrop}
                 onPageDimensionsChange={handlePageDimensionsChange}
                 onViewportWidthChange={handleViewportWidthChange}
+                onBatchUpdatePage={updateActivePage}
               />
             )}
           </div>
+
+          <MobileToolDock
+            toolMode={toolMode}
+            isTwoSidePreview={isTwoSidePreview}
+            onChangeToolMode={(nextMode) => {
+              setToolMode(nextMode);
+              setIsTwoSidePreview(false);
+            }}
+            onOpenSignatureModal={() => setIsSignatureModalOpen(true)}
+            onToggleTwoSidePreview={() => {
+              setIsTwoSidePreview((prev) => !prev);
+              setSelectedOverlay(null);
+            }}
+          />
 
           {isExtractModalOpen && (
             <ExtractModal

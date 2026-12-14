@@ -263,10 +263,41 @@ export function UploadDropzone({
   };
 
   const navLinks = [
-    { href: '#tools', label: 'Tools' },
-    { href: '#how-it-works', label: 'How it works' },
-    { href: '#faq', label: 'FAQ' },
+    { id: 'tools', label: 'Tools' },
+    { id: 'how-it-works', label: 'How it works' },
+    { id: 'faq', label: 'FAQ' },
   ] as const;
+
+  const scrollToSection = (sectionId: string): void => {
+    const el = document.getElementById(sectionId);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    if (window.location.hash) {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}`,
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (window.location.hash) {
+      const targetId = window.location.hash.slice(1);
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}`,
+      );
+      if (targetId) {
+        document.getElementById(targetId)?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'start',
+        });
+      }
+    }
+  }, []);
 
   return (
     <div className="min-h-dvh bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -280,8 +311,9 @@ export function UploadDropzone({
         ].join(' ')}
       >
         <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6">
-          <a
-            href="#home"
+          <button
+            type="button"
+            onClick={() => scrollToSection('home')}
             className="flex items-center gap-2.5 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           >
             <img
@@ -292,7 +324,7 @@ export function UploadDropzone({
             <span className="text-base font-bold tracking-tight text-slate-900 dark:text-white">
               PDF Studio
             </span>
-          </a>
+          </button>
 
           <div className="flex items-center gap-2 sm:gap-6">
             <nav
@@ -300,13 +332,14 @@ export function UploadDropzone({
               className="hidden items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300 md:flex"
             >
               {navLinks.map((item) => (
-                <a
-                  key={item.href}
-                  href={item.href}
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => scrollToSection(item.id)}
                   className="rounded-md px-1 py-0.5 transition hover:text-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:hover:text-indigo-400"
                 >
                   {item.label}
-                </a>
+                </button>
               ))}
             </nav>
 
@@ -350,14 +383,17 @@ export function UploadDropzone({
           >
             <div className="flex flex-col gap-1">
               {navLinks.map((item) => (
-                <a
-                  key={item.href}
-                  href={item.href}
-                  onClick={() => setIsMobileNavOpen(false)}
-                  className="rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 dark:text-slate-200 dark:hover:bg-slate-900 dark:hover:text-indigo-400"
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setIsMobileNavOpen(false);
+                    scrollToSection(item.id);
+                  }}
+                  className="rounded-lg px-3 py-2 text-left text-sm font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 dark:text-slate-200 dark:hover:bg-slate-900 dark:hover:text-indigo-400"
                 >
                   {item.label}
-                </a>
+                </button>
               ))}
               <button
                 type="button"

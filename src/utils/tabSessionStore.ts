@@ -295,6 +295,81 @@ export function acquireTabSessionLock(): {
   };
 }
 
+export function packSourcesBinary(sources: Record<string, ArrayBuffer>): Uint8Array {
+  const encoder = new TextEncoder();
+  const entries = Object.entries(sources).map(([id, buf]) => ({
+    idBytes: encoder.encode(id),
+    bufBytes: new Uint8Array(buf),
+  }));
+
+  let totalBytes = 4;
+  for (const entry of entries) {
+    totalBytes += 4 + entry.idBytes.byteLength + 4 + entry.bufBytes.byteLength;
+  }
+
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer);
+  let offset = 0;
+
+  view.setUint32(offset, entries.length, true);
+  offset += 4;
+
+  for (const entry of entries) {
+    view.setUint32(offset, entry.idBytes.byteLength, true);
+    offset += 4;
+    out.set(entry.idBytes, offset);
+    offset += entry.idBytes.byteLength;
+
+    view.setUint32(offset, entry.bufBytes.byteLength, true);
+    offset += 4;
+    out.set(entry.bufBytes, offset);
+    offset += entry.bufBytes.byteLength;
+  }
+
+  return out;
+}
+
+export function unpackSourcesBinary(bytes: Uint8Array): Record<string, ArrayBuffer> {
+  const decoder = new TextDecoder();
+  const totalLength = bytes.byteLength;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, totalLength);
+  let offset = 0;
+
+  const sourceCount = readUint32Bounded(view, offset, totalLength);
+  offset += 4;
+  if (sourceCount > MAX_UNPACK_SOURCES) {
+    throw new Error('Too many sources in session');
+  }
+
+  const sources: Record<string, ArrayBuffer> = Object.create(null) as Record<
+    string,
+    ArrayBuffer
+  >;
+  for (let i = 0; i < sourceCount; i += 1) {
+    const idLen = readUint32Bounded(view, offset, totalLength);
+    offset += 4;
+    if (idLen === 0 || idLen > 128 || idLen > totalLength - offset) {
+      throw new Error('Invalid source ID length');
+    }
+    const sourceId = decoder.decode(bytes.subarray(offset, offset + idLen));
+    offset += idLen;
+    if (FORBIDDEN_KEYS.has(sourceId)) {
+      throw new Error('Invalid source ID');
+    }
+
+    const bufLen = readUint32Bounded(view, offset, totalLength);
+    offset += 4;
+    if (bufLen > totalLength - offset) {
+      throw new Error('Invalid source buffer length');
+    }
+    const slice = bytes.slice(offset, offset + bufLen);
+    offset += bufLen;
+    sources[sourceId] = slice.buffer;
+  }
+
+  return sources;
+}
+
 /**
  * Deletes any IndexedDB session records whose owning tab is no longer open
  * (detected via non-blocking Web Lock availability check).
@@ -310,11 +385,12 @@ export async function sweepClosedTabSessions(currentTabId: string): Promise<void
     const keys = await idbGetAllKeys(db);
 
     for (const storedId of keys) {
-      if (storedId === currentTabId) {
+      const ownerTabId = storedId.replace(/:(meta|sources)$/, '');
+      if (ownerTabId === currentTabId) {
         continue;
       }
       await navigator.locks.request(
-        `${LOCK_PREFIX}${storedId}`,
+        `${LOCK_PREFIX}${ownerTabId}`,
         { mode: 'exclusive', ifAvailable: true },
         async (lock) => {
           if (lock && db) {
@@ -330,9 +406,9 @@ export async function sweepClosedTabSessions(currentTabId: string): Promise<void
   }
 }
 
-export async function saveTabSession(
-  tabId: string,
-  data: PersistedSessionData,
+async function encryptAndPutRecord(
+  recordId: string,
+  plainBytes: Uint8Array,
 ): Promise<void> {
   const key = await getOrCreateTabKey();
   if (!key) {
@@ -341,17 +417,15 @@ export async function saveTabSession(
 
   let db: IDBDatabase | null = null;
   try {
-    const packed = packSessionBinary(data);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const ciphertext = await window.crypto.subtle.encrypt(
       { name: 'AES-GCM', iv },
       key,
-      packed.slice(),
+      plainBytes.slice(),
     );
-
     db = await openSessionDb();
     await idbPutRecord(db, {
-      id: tabId,
+      id: recordId,
       iv: iv.buffer,
       ciphertext,
     });
@@ -360,6 +434,34 @@ export async function saveTabSession(
   } finally {
     db?.close();
   }
+}
+
+export async function saveTabSources(
+  tabId: string,
+  sources: Record<string, ArrayBuffer>,
+): Promise<void> {
+  await encryptAndPutRecord(`${tabId}:sources`, packSourcesBinary(sources));
+}
+
+export async function saveTabMeta(
+  tabId: string,
+  meta: PersistedSessionMeta,
+): Promise<void> {
+  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  await encryptAndPutRecord(`${tabId}:meta`, metaBytes);
+}
+
+export async function saveTabSession(
+  tabId: string,
+  data: PersistedSessionData,
+): Promise<void> {
+  await saveTabSources(tabId, data.sources);
+  await saveTabMeta(tabId, {
+    pages: data.pages,
+    activePageIndex: data.activePageIndex,
+    zoom: data.zoom,
+    outputFilename: data.outputFilename,
+  });
 }
 
 export async function restoreTabSession(
@@ -373,15 +475,49 @@ export async function restoreTabSession(
   let db: IDBDatabase | null = null;
   try {
     db = await openSessionDb();
-    const record = await idbGetRecord(db, tabId);
-    if (!record) {
+    const metaRec = await idbGetRecord(db, `${tabId}:meta`);
+    const sourcesRec = await idbGetRecord(db, `${tabId}:sources`);
+
+    if (metaRec && sourcesRec) {
+      const [metaPlain, sourcesPlain] = await Promise.all([
+        window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: new Uint8Array(metaRec.iv) },
+          key,
+          metaRec.ciphertext,
+        ),
+        window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: new Uint8Array(sourcesRec.iv) },
+          key,
+          sourcesRec.ciphertext,
+        ),
+      ]);
+
+      const meta = JSON.parse(
+        new TextDecoder().decode(new Uint8Array(metaPlain)),
+      ) as PersistedSessionMeta;
+      if (!meta || typeof meta !== 'object' || !Array.isArray(meta.pages)) {
+        return null;
+      }
+
+      const sources = unpackSourcesBinary(new Uint8Array(sourcesPlain));
+      return {
+        pages: meta.pages,
+        activePageIndex: meta.activePageIndex,
+        zoom: meta.zoom,
+        outputFilename: meta.outputFilename,
+        sources,
+      };
+    }
+
+    const legacyRecord = await idbGetRecord(db, tabId);
+    if (!legacyRecord) {
       return null;
     }
 
     const plaintext = await window.crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: new Uint8Array(record.iv) },
+      { name: 'AES-GCM', iv: new Uint8Array(legacyRecord.iv) },
       key,
-      record.ciphertext,
+      legacyRecord.ciphertext,
     );
 
     return unpackSessionBinary(new Uint8Array(plaintext));
@@ -398,7 +534,11 @@ export async function clearTabSession(tabId: string): Promise<void> {
   try {
     window.sessionStorage.removeItem(TAB_CRYPTO_KEY);
     db = await openSessionDb();
-    await idbDeleteRecord(db, tabId);
+    await Promise.all([
+      idbDeleteRecord(db, tabId),
+      idbDeleteRecord(db, `${tabId}:meta`),
+      idbDeleteRecord(db, `${tabId}:sources`),
+    ]);
   } catch {
     // Ignore storage errors
   } finally {

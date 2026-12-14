@@ -289,7 +289,7 @@ export function CropOverlay({
             aria-label={`Resize ${h.label}`}
             aria-valuenow={pctW}
             onPointerDown={(e) => startHandleDrag(h.kind, e)}
-            className={`absolute h-3 w-3 rounded-sm border border-white bg-blue-600 shadow-sm dark:border-slate-900 dark:bg-blue-400 ${h.className}`}
+            className={`absolute h-4 w-4 rounded-sm border border-white bg-blue-600 shadow-sm dark:border-slate-900 dark:bg-blue-400 md:h-3 md:w-3 ${h.className}`}
           />
         ))}
       </div>
@@ -297,7 +297,7 @@ export function CropOverlay({
       {/* Floating Crop Action Bar */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="fixed bottom-5 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white/95 px-3.5 py-2 shadow-xl backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:shadow-2xl"
+        className="fixed bottom-20 left-1/2 z-30 flex w-[calc(100vw-1.5rem)] max-w-max -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white/95 px-3.5 py-2 shadow-xl backdrop-blur dark:border-slate-700 dark:bg-slate-900/95 dark:shadow-2xl md:bottom-5"
       >
         <span className="mr-1 text-xs font-medium text-slate-600 dark:text-slate-300">
           Crop ({pctW}% × {pctH}%)

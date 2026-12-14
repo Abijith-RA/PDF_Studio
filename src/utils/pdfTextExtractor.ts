@@ -29,40 +29,59 @@ function toHexByte(value: number): string {
     .padStart(2, '0');
 }
 
-function sampleBackgroundHex(
+interface CanvasPixelSnapshot {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}
+
+function captureCanvasSnapshot(
   canvasCtx: CanvasRenderingContext2D,
+): CanvasPixelSnapshot | null {
+  const { width, height } = canvasCtx.canvas;
+  if (width <= 0 || height <= 0 || width * height > 16_000_000) {
+    return null;
+  }
+  try {
+    return {
+      width,
+      height,
+      data: canvasCtx.getImageData(0, 0, width, height).data,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sampleBackgroundHexFromSnapshot(
+  snapshot: CanvasPixelSnapshot | null,
   cssX: number,
   cssY: number,
   viewportWidth: number,
 ): string {
-  const canvas = canvasCtx.canvas;
-  if (canvas.width <= 0 || canvas.height <= 0 || viewportWidth <= 0) {
+  if (!snapshot || viewportWidth <= 0) {
     return '#ffffff';
   }
 
-  const dpr = canvas.width / viewportWidth;
+  const dpr = snapshot.width / viewportWidth;
   const px = Math.round((cssX - 1) * dpr);
   const py = Math.round((cssY - 1) * dpr);
 
-  if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) {
+  if (px < 0 || py < 0 || px >= snapshot.width || py >= snapshot.height) {
     return '#ffffff';
   }
 
-  try {
-    const pixel = canvasCtx.getImageData(px, py, 1, 1).data;
-    const r = pixel[0];
-    const g = pixel[1];
-    const b = pixel[2];
-    const a = pixel[3];
+  const idx = (py * snapshot.width + px) * 4;
+  const r = snapshot.data[idx];
+  const g = snapshot.data[idx + 1];
+  const b = snapshot.data[idx + 2];
+  const a = snapshot.data[idx + 3];
 
-    if (a < 128 || r + g + b < 240) {
-      return '#ffffff';
-    }
-
-    return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
-  } catch {
+  if (a < 128 || r + g + b < 240) {
     return '#ffffff';
   }
+
+  return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
 }
 
 function canMergeHorizontalRuns(prev: RawTextBox, next: RawTextBox): boolean {
@@ -205,6 +224,7 @@ export async function extractPageTextItems(
   }
 
   const groupedLines = mergeHorizontalRunsIntoLines(rawBoxes);
+  const canvasSnapshot = captureCanvasSnapshot(canvasCtx);
   const detected: DetectedTextItem[] = [];
 
   groupedLines.forEach((line, lineIndex) => {
@@ -222,8 +242,8 @@ export async function extractPageTextItems(
       return;
     }
 
-    const sampledBgHex = sampleBackgroundHex(
-      canvasCtx,
+    const sampledBgHex = sampleBackgroundHexFromSnapshot(
+      canvasSnapshot,
       line.minX,
       line.minY,
       viewport.width,
