@@ -1,0 +1,42 @@
+name: Keep Supabase Alive
+
+on:
+  schedule:
+    # Run once every 24 hours at 00:00 UTC to prevent free-tier auto-pausing (7-day inactivity rule)
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase REST API
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY repository secret."
+            exit 1
+          fi
+
+          BASE_URL="${SUPABASE_URL%/}"
+          ENDPOINT="${BASE_URL}/rest/v1/app_logs?select=id&limit=1"
+
+          if [[ "$SUPABASE_SERVICE_ROLE_KEY" == sb_secret_* ]]; then
+            STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 \
+              -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+              "$ENDPOINT")
+          else
+            STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 \
+              -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+              -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+              "$ENDPOINT")
+          fi
+
+          echo "Supabase keep-alive HTTP status: $STATUS"
+          if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
+            exit 1
+          fi
