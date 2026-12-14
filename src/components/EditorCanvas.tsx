@@ -1468,23 +1468,35 @@ export function EditorCanvas({
     hasExtractedCurrentRender &&
     detectedTextItems.length === 0;
 
+  const hasSelectionToolbar =
+    groupCount > 0 ||
+    selectedText !== null ||
+    selectedRedaction !== null ||
+    selectedEditedText !== null ||
+    selectedStamp !== null ||
+    selectedHighlight !== null ||
+    selectedDrawing !== null;
+
+  const hasToolSpecificToolbar =
+    (toolMode === 'edit-text' && (activeEditDraft !== null || showScannedNotice)) ||
+    toolMode === 'text' ||
+    toolMode === 'redact' ||
+    toolMode === 'highlight' ||
+    toolMode === 'draw';
+
+  const isMobileOnlySelectBar =
+    toolMode === 'view' && !hasSelectionToolbar && !activeEditDraft;
+
   return (
     <div className="relative flex flex-1 flex-col overflow-hidden">
       {/* Contextual Sub-Toolbar */}
-      {(toolMode === 'view' ||
-        (toolMode === 'edit-text' && (activeEditDraft !== null || showScannedNotice)) ||
-        toolMode === 'text' ||
-        toolMode === 'redact' ||
-        toolMode === 'highlight' ||
-        toolMode === 'draw' ||
-        groupCount > 0 ||
-        selectedText !== null ||
-        selectedRedaction !== null ||
-        selectedEditedText !== null ||
-        selectedStamp !== null ||
-        selectedHighlight !== null ||
-        selectedDrawing !== null) && (
-        <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200 sm:px-4">
+      {(hasSelectionToolbar || hasToolSpecificToolbar || toolMode === 'view') && (
+        <div
+          className={[
+            'flex flex-wrap items-center gap-2.5 border-b border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200 sm:px-4',
+            isMobileOnlySelectBar ? 'md:hidden' : '',
+          ].join(' ')}
+        >
           {activeEditDraft ? (
             <>
               <div className="flex items-center gap-1.5 text-blue-600 dark:text-blue-400">
@@ -2059,25 +2071,20 @@ export function EditorCanvas({
           ) : (
             <>
               {toolMode === 'view' ? (
-                <div className="flex w-full flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setTouchGroupBoxMode((prev) => !prev)}
-                    aria-pressed={touchGroupBoxMode}
-                    className={[
-                      'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition md:hidden',
-                      touchGroupBoxMode
-                        ? 'border-blue-600 bg-blue-600 text-white'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200',
-                    ].join(' ')}
-                  >
-                    <BoxSelect className="h-3.5 w-3.5" />
-                    {touchGroupBoxMode ? 'Box Select: ON' : 'Select Group Box'}
-                  </button>
-                  <span className="text-slate-500 dark:text-slate-400">
-                    Drag a box to select a group • Click text to nudge with Arrow keys • Double-click to edit inline
-                  </span>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setTouchGroupBoxMode((prev) => !prev)}
+                  aria-pressed={touchGroupBoxMode}
+                  className={[
+                    'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition md:hidden',
+                    touchGroupBoxMode
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200',
+                  ].join(' ')}
+                >
+                  <BoxSelect className="h-3.5 w-3.5" />
+                  {touchGroupBoxMode ? 'Box Select: ON' : 'Select Group Box'}
+                </button>
               ) : (
                 <div className="flex items-center gap-1.5">
                   <button
