@@ -574,6 +574,14 @@ function applyPageEdits(
   }
 }
 
+function shouldFlattenPage(page: PageState): boolean {
+  return (
+    page.redactions.length > 0 ||
+    page.editedTexts.length > 0 ||
+    page.crop !== null
+  );
+}
+
 export type PdfSourceInput = ArrayBuffer | Record<string, ArrayBuffer>;
 
 async function buildDocumentFromPageStates(
@@ -618,7 +626,7 @@ async function buildDocumentFromPageStates(
     const willFlatten =
       canFlattenInBrowser &&
       Boolean(pdfDocs[page.sourceId]) &&
-      (page.redactions.length > 0 || page.editedTexts.length > 0);
+      shouldFlattenPage(page);
     if (willFlatten) {
       continue;
     }
@@ -633,11 +641,9 @@ async function buildDocumentFromPageStates(
 
   for (const state of targetPages) {
     const sourcePdfProxy = canFlattenInBrowser ? pdfDocs[state.sourceId] : undefined;
-    const needsFlattening =
-      state.redactions.length > 0 || state.editedTexts.length > 0;
 
-    if (sourcePdfProxy && needsFlattening) {
-      // Truly destroy underlying text streams on redacted / text-edited pages
+    if (sourcePdfProxy && shouldFlattenPage(state)) {
+      // Truly destroy underlying text/margin streams on redacted, text-edited, or cropped pages
       await appendFlattenedRedactedPage(outDoc, sourcePdfProxy, state);
       continue;
     }

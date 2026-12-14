@@ -55,6 +55,18 @@ import {
   sweepClosedTabSessions,
 } from './utils/tabSessionStore';
 
+function loadHardenedPdfDocument(buffer: ArrayBuffer): Promise<PDFDocumentProxy> {
+  // Always pass buffer.slice(0) so PDF.js worker never detaches the master ArrayBuffer,
+  // disable XFA/external worker fetches, and cap embedded image decompression size.
+  const loadingTask = pdfjsLib.getDocument({
+    data: buffer.slice(0),
+    enableXfa: false,
+    useWorkerFetch: false,
+    maxImageSize: 25_000_000,
+  });
+  return loadingTask.promise;
+}
+
 async function destroyPdfDocument(doc: PDFDocumentProxy): Promise<void> {
   try {
     await doc.cleanup();
@@ -210,8 +222,7 @@ export function App() {
 
         try {
           for (const [sourceId, buffer] of Object.entries(restored.sources)) {
-            const loadingTask = pdfjsLib.getDocument({ data: buffer.slice(0) });
-            const doc = await loadingTask.promise;
+            const doc = await loadHardenedPdfDocument(buffer);
             restoredDocs[sourceId] = doc;
             if (cancelled || seqAtMount !== loadSeqRef.current) {
               for (const d of Object.values(restoredDocs)) {
@@ -263,9 +274,7 @@ export function App() {
       newPages: PageState[];
     }> => {
       const buffer = await file.arrayBuffer();
-      // Always pass buffer.slice(0) so PDF.js worker never detaches the master ArrayBuffer
-      const loadingTask = pdfjsLib.getDocument({ data: buffer.slice(0) });
-      const candidateDoc = await loadingTask.promise;
+      const candidateDoc = await loadHardenedPdfDocument(buffer);
 
       try {
         if (candidateDoc.numPages < 1) {
