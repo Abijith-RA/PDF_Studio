@@ -8,9 +8,11 @@ import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 import { EditorCanvas } from './components/EditorCanvas';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExtractModal } from './components/ExtractModal';
+import { ReportModal } from './components/ReportModal';
 import { SignatureModal } from './components/SignatureModal';
 import { ThumbnailSidebar } from './components/ThumbnailSidebar';
 import { Toolbar } from './components/Toolbar';
+import { TwoSidePreview } from './components/TwoSidePreview';
 import { UploadDropzone } from './components/UploadDropzone';
 import { useHistory } from './hooks/useHistory';
 import { useTheme } from './hooks/useTheme';
@@ -28,6 +30,13 @@ import type {
   TextOverlay,
   ToastMessage,
 } from './types/pdf';
+import {
+  createBlankPdfPageBuffer,
+  getBlankPageCacheKey,
+  resolveBlankPageDimensions,
+  type BlankPageColor,
+  type BlankPagePreset,
+} from './utils/blankPage';
 import {
   exportEditedPdf,
   extractPagesPdf,
@@ -103,6 +112,19 @@ async function renderPageThumbnail(
   return dataUrl;
 }
 
+function getInitialResponsiveZoom(): number {
+  if (typeof window === 'undefined') {
+    return 1.1;
+  }
+  const width = window.innerWidth;
+  if (width >= 1024) {
+    return 1.1;
+  }
+  const sidebarOffset = width >= 768 ? 288 : 28;
+  const availableWidth = Math.max(260, width - sidebarOffset);
+  return Math.min(1.1, Math.max(0.45, Number((availableWidth / 612).toFixed(2))));
+}
+
 export function App() {
   const { themeMode, resolvedTheme, cycleTheme } = useTheme();
   const [sourceBytesMap, setSourceBytesMap] = useState<Record<string, ArrayBuffer>>({});
@@ -116,8 +138,12 @@ export function App() {
   const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [isRestoringSession, setIsRestoringSession] = useState(false);
   const [isMergingFile, setIsMergingFile] = useState(false);
+  const [isAddingBlankPage, setIsAddingBlankPage] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [isTwoSidePreview, setIsTwoSidePreview] = useState(false);
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [isReportModalOpen, setIsReportModalOpen] = useState(false);
 
   const {
     state: pages,
@@ -188,6 +214,8 @@ export function App() {
     setOutputFilename('edited-document.pdf');
     setIsExtractModalOpen(false);
     setIsSignatureModalOpen(false);
+    setIsTwoSidePreview(false);
+    setIsMobileSidebarOpen(false);
     if (tabIdRef.current) {
       void clearTabSession(tabIdRef.current);
     }
@@ -351,7 +379,9 @@ export function App() {
         setSelectedForExtract(new Set());
         setSelectedOverlay(null);
         setToolMode('view');
-        setZoom(1.1);
+        setIsTwoSidePreview(false);
+        setIsMobileSidebarOpen(false);
+        setZoom(getInitialResponsiveZoom());
 
         const baseName = file.name.replace(/\.pdf$/i, '');
         setOutputFilename(sanitizeFilename(`${baseName}-edited.pdf`));
@@ -613,6 +643,100 @@ export function App() {
     [activePage?.id, pages.length, safeActivePageIndex, setPages],
   );
 
+  const handleAddBlankPage = useCallback(
+    async (
+      color: BlankPageColor,
+      preset: BlankPagePreset = 'match',
+      insertAfterIndex?: number,
+    ) => {
+      if (isAddingBlankPage || pages.length === 0) {
+        return;
+      }
+
+      if (pages.length >= MAX_TOTAL_PAGES) {
+        pushToast('error', `Maximum limit of ${MAX_TOTAL_PAGES} pages reached.`);
+        return;
+      }
+
+      setIsAddingBlankPage(true);
+      try {
+        const { widthPt, heightPt } = resolveBlankPageDimensions(
+          preset,
+          pageDimsRef.current,
+        );
+        const blankSourceId = getBlankPageCacheKey(widthPt, heightPt, color);
+        let doc = sourcePdfDocsRef.current[blankSourceId];
+
+        if (!doc) {
+          const buffer = await createBlankPdfPageBuffer(widthPt, heightPt, color);
+          const existingBytes = Object.values(sourceBytesMap).reduce(
+            (sum, buf) => sum + buf.byteLength,
+            0,
+          );
+          if (existingBytes + buffer.byteLength > MAX_TOTAL_SOURCE_BYTES) {
+            pushToast('error', 'Document memory limit reached.');
+            return;
+          }
+
+          doc = await loadHardenedPdfDocument(buffer);
+          sourcePdfDocsRef.current = {
+            ...sourcePdfDocsRef.current,
+            [blankSourceId]: doc,
+          };
+          setSourcePdfDocs((prev) => ({ ...prev, [blankSourceId]: doc }));
+          setSourceBytesMap((prev) => ({ ...prev, [blankSourceId]: buffer }));
+        }
+
+        const thumbnailUrl = await renderPageThumbnail(doc, 1);
+        const newPage: PageState = {
+          id: crypto.randomUUID(),
+          sourceId: blankSourceId,
+          originalIndex: 0,
+          rotation: 0,
+          crop: null,
+          texts: [],
+          redactions: [],
+          editedTexts: [],
+          stamps: [],
+          highlights: [],
+          drawings: [],
+          thumbnailUrl,
+        };
+
+        const targetInsertIdx = Math.min(
+          pages.length,
+          Math.max(0, (insertAfterIndex ?? safeActivePageIndex) + 1),
+        );
+
+        setPages((prev) => {
+          const next = [...prev];
+          next.splice(targetInsertIdx, 0, newPage);
+          return next;
+        });
+        setActivePageIndex(targetInsertIdx);
+        setSelectedOverlay(null);
+        pushToast(
+          'success',
+          color === 'black'
+            ? `Inserted black page at Page ${targetInsertIdx + 1}.`
+            : `Inserted blank page at Page ${targetInsertIdx + 1}.`,
+        );
+      } catch {
+        pushToast('error', 'Could not create blank page.');
+      } finally {
+        setIsAddingBlankPage(false);
+      }
+    },
+    [
+      isAddingBlankPage,
+      pages.length,
+      pushToast,
+      safeActivePageIndex,
+      setPages,
+      sourceBytesMap,
+    ],
+  );
+
   const handleDuplicatePage = useCallback(
     (index: number) => {
       const targetPage = pages[index];
@@ -716,7 +840,8 @@ export function App() {
   const handleDeletePage = useCallback(
     (index: number) => {
       if (pages.length <= 1) {
-        pushToast('info', 'At least one page must remain in the document.');
+        resetWorkspace();
+        pushToast('info', 'Last page deleted — document closed.');
         return;
       }
 
@@ -734,8 +859,36 @@ export function App() {
       setSelectedOverlay(null);
       pushToast('info', `Removed page ${index + 1}.`);
     },
-    [pages.length, pushToast, setPages],
+    [pages.length, pushToast, resetWorkspace, setPages],
   );
+
+  const handleDeleteSelectedPages = useCallback(() => {
+    if (selectedForExtract.size === 0) {
+      return;
+    }
+
+    if (selectedForExtract.size >= pages.length) {
+      resetWorkspace();
+      pushToast('info', 'All pages deleted — document closed.');
+      return;
+    }
+
+    const removedCount = selectedForExtract.size;
+    setPages((prev) => prev.filter((_, idx) => !selectedForExtract.has(idx)));
+    setActivePageIndex((curr) => {
+      const remainingBefore = Array.from({ length: curr }, (_, idx) => idx).filter(
+        (idx) => !selectedForExtract.has(idx),
+      ).length;
+      const remainingTotal = pages.length - removedCount;
+      return Math.min(Math.max(0, remainingTotal - 1), remainingBefore);
+    });
+    setSelectedForExtract(new Set());
+    setSelectedOverlay(null);
+    pushToast(
+      'info',
+      `Removed ${removedCount} page${removedCount === 1 ? '' : 's'}.`,
+    );
+  }, [pages.length, pushToast, resetWorkspace, selectedForExtract, setPages]);
 
   const handleToggleExtractSelect = useCallback((index: number) => {
     setSelectedForExtract((prev) => {
@@ -1144,6 +1297,10 @@ export function App() {
           setIsSignatureModalOpen(false);
           return;
         }
+        if (isReportModalOpen) {
+          setIsReportModalOpen(false);
+          return;
+        }
         if (selectedOverlay !== null) {
           setSelectedOverlay(null);
           return;
@@ -1221,6 +1378,7 @@ export function App() {
     handleExport,
     handleResetEditedText,
     isExtractModalOpen,
+    isReportModalOpen,
     isSignatureModalOpen,
     redo,
     selectedOverlay,
@@ -1246,12 +1404,16 @@ export function App() {
           themeMode={themeMode}
           resolvedTheme={resolvedTheme}
           onCycleTheme={cycleTheme}
+          onOpenReport={() => setIsReportModalOpen(true)}
         />
       ) : (
-        <div className="flex h-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <div className="flex h-dvh flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
           <Toolbar
             toolMode={toolMode}
-            onChangeToolMode={setToolMode}
+            onChangeToolMode={(nextMode) => {
+              setToolMode(nextMode);
+              setIsTwoSidePreview(false);
+            }}
             zoom={zoom}
             onZoomIn={handleZoomIn}
             onZoomOut={handleZoomOut}
@@ -1276,9 +1438,18 @@ export function App() {
             themeMode={themeMode}
             resolvedTheme={resolvedTheme}
             onCycleTheme={cycleTheme}
+            pageCount={pages.length}
+            activePageNumber={safeActivePageIndex + 1}
+            onOpenMobileSidebar={() => setIsMobileSidebarOpen(true)}
+            isTwoSidePreview={isTwoSidePreview}
+            onToggleTwoSidePreview={() => {
+              setIsTwoSidePreview((prev) => !prev);
+              setSelectedOverlay(null);
+            }}
+            onOpenReport={() => setIsReportModalOpen(true)}
           />
 
-          <div className="flex flex-1 overflow-hidden">
+          <div className="relative flex flex-1 overflow-hidden">
             <ThumbnailSidebar
               pages={pages}
               activePageIndex={safeActivePageIndex}
@@ -1293,42 +1464,67 @@ export function App() {
               onDuplicatePage={handleDuplicatePage}
               onRotatePage={handleRotatePage}
               onDeletePage={handleDeletePage}
+              onDeleteSelectedPages={handleDeleteSelectedPages}
               onOpenExtractModal={() => setIsExtractModalOpen(true)}
               onRequestMergePdf={() => mergeInputRef.current?.click()}
               isMerging={isMergingFile}
+              onAddBlankPage={(color, preset, insertAfterIndex) =>
+                void handleAddBlankPage(color, preset, insertAfterIndex)
+              }
+              isAddingBlankPage={isAddingBlankPage}
+              isMobileOpen={isMobileSidebarOpen}
+              onCloseMobile={() => setIsMobileSidebarOpen(false)}
             />
 
-            <EditorCanvas
-              pdfDoc={activePdfDoc}
-              pageState={activePage}
-              zoom={zoom}
-              toolMode={toolMode}
-              onChangeToolMode={setToolMode}
-              selectedOverlay={selectedOverlay}
-              onSelectOverlay={setSelectedOverlay}
-              onAddTextOverlay={handleAddTextOverlay}
-              onUpdateTextOverlay={handleUpdateTextOverlay}
-              onDeleteTextOverlay={handleDeleteTextOverlay}
-              onAddRedaction={handleAddRedaction}
-              onUpdateRedaction={handleUpdateRedaction}
-              onDeleteRedaction={handleDeleteRedaction}
-              onUpsertEditedText={handleUpsertEditedText}
-              onResetEditedText={handleResetEditedText}
-              onUpdateStamp={handleUpdateStamp}
-              onDeleteStamp={handleDeleteStamp}
-              onAddHighlight={handleAddHighlight}
-              onAddHighlights={handleAddHighlights}
-              onUpdateHighlight={handleUpdateHighlight}
-              onDeleteHighlight={handleDeleteHighlight}
-              onAddDrawing={handleAddDrawing}
-              onDeleteDrawing={handleDeleteDrawing}
-              onZoomDelta={handleZoomDelta}
-              onApplyCropCurrent={handleApplyCropCurrent}
-              onApplyCropAll={handleApplyCropAll}
-              onResetCrop={handleResetCrop}
-              onPageDimensionsChange={handlePageDimensionsChange}
-              onViewportWidthChange={handleViewportWidthChange}
-            />
+            {isTwoSidePreview ? (
+              <TwoSidePreview
+                pages={pages}
+                sourcePdfDocs={sourcePdfDocs}
+                activePageIndex={safeActivePageIndex}
+                onSelectPageToEdit={(pageIdx) => {
+                  setActivePageIndex(pageIdx);
+                  setIsTwoSidePreview(false);
+                  setSelectedOverlay(null);
+                }}
+                onAddBlankPageAfter={(afterIdx, color) =>
+                  void handleAddBlankPage(color, 'match', afterIdx)
+                }
+                isAddingBlankPage={isAddingBlankPage}
+                onClosePreview={() => setIsTwoSidePreview(false)}
+              />
+            ) : (
+              <EditorCanvas
+                pdfDoc={activePdfDoc}
+                pageState={activePage}
+                zoom={zoom}
+                toolMode={toolMode}
+                onChangeToolMode={setToolMode}
+                selectedOverlay={selectedOverlay}
+                onSelectOverlay={setSelectedOverlay}
+                onAddTextOverlay={handleAddTextOverlay}
+                onUpdateTextOverlay={handleUpdateTextOverlay}
+                onDeleteTextOverlay={handleDeleteTextOverlay}
+                onAddRedaction={handleAddRedaction}
+                onUpdateRedaction={handleUpdateRedaction}
+                onDeleteRedaction={handleDeleteRedaction}
+                onUpsertEditedText={handleUpsertEditedText}
+                onResetEditedText={handleResetEditedText}
+                onUpdateStamp={handleUpdateStamp}
+                onDeleteStamp={handleDeleteStamp}
+                onAddHighlight={handleAddHighlight}
+                onAddHighlights={handleAddHighlights}
+                onUpdateHighlight={handleUpdateHighlight}
+                onDeleteHighlight={handleDeleteHighlight}
+                onAddDrawing={handleAddDrawing}
+                onDeleteDrawing={handleDeleteDrawing}
+                onZoomDelta={handleZoomDelta}
+                onApplyCropCurrent={handleApplyCropCurrent}
+                onApplyCropAll={handleApplyCropAll}
+                onResetCrop={handleResetCrop}
+                onPageDimensionsChange={handlePageDimensionsChange}
+                onViewportWidthChange={handleViewportWidthChange}
+              />
+            )}
           </div>
 
           {isExtractModalOpen && (
@@ -1347,6 +1543,16 @@ export function App() {
             />
           )}
         </div>
+      )}
+
+      {isReportModalOpen && (
+        <ReportModal
+          pageContext={activePdfDoc && activePage ? 'editor' : 'landing'}
+          onClose={() => setIsReportModalOpen(false)}
+          onSubmitted={() =>
+            pushToast('success', 'Thank you! Your report was submitted.')
+          }
+        />
       )}
 
       {/* Toast Notification Stack */}

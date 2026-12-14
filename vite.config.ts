@@ -4,6 +4,7 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import apiLogHandler from './api/log.ts';
+import apiReportHandler from './api/report.ts';
 
 function localApiLogPlugin(): Plugin {
   const projectRoot = fileURLToPath(new URL('.', import.meta.url));
@@ -27,6 +28,9 @@ function localApiLogPlugin(): Plugin {
 
     middlewares.use('/api/log', (req, res) => {
       void apiLogHandler(req, res);
+    });
+    middlewares.use('/api/report', (req, res) => {
+      void apiReportHandler(req, res);
     });
   };
 

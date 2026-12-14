@@ -39,3 +39,22 @@ revoke all on table public.app_logs from anon, authenticated, public;
 
 -- Optional: Run periodically or via pg_cron to retain only the latest 30 days of logs:
 -- delete from public.app_logs where created_at < now() - interval '30 days';
+
+-- User-submitted bug/feedback reports from landing page and editor toolbar.
+-- Stores ONLY sanitized category, message (5-1000 chars), coarse context, device type, and version.
+create table if not exists public.user_reports (
+  id uuid primary key default gen_random_uuid(),
+  created_at timestamptz not null default now(),
+  category text not null check (category in ('bug', 'feature', 'ui', 'other')),
+  message text not null check (char_length(message) between 5 and 1000),
+  page_context text not null check (page_context in ('landing', 'editor')),
+  device_type text not null check (device_type in ('mobile', 'tablet', 'desktop')),
+  app_version text not null check (app_version ~ '^[A-Za-z0-9._-]{1,24}$')
+);
+
+create index if not exists idx_user_reports_created_at_desc
+  on public.user_reports (created_at desc);
+
+alter table public.user_reports enable row level security;
+
+revoke all on table public.user_reports from anon, authenticated, public;

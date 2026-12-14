@@ -140,3 +140,84 @@ export function logAppEvent(payload: RemoteLogPayload): void {
     // Ignore synchronous fetch restrictions
   }
 }
+
+export type ReportCategory = 'bug' | 'feature' | 'ui' | 'other';
+export type ReportPageContext = 'landing' | 'editor';
+
+export interface SubmitReportResult {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * Submits a user feedback / bug report message to same-origin `/api/report`.
+ */
+export async function submitUserReport(payload: {
+  category: ReportCategory;
+  message: string;
+  pageContext: ReportPageContext;
+}): Promise<SubmitReportResult> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') {
+    return { ok: false, error: 'Reporting is unavailable in this environment.' };
+  }
+
+  const trimmed = payload.message.trim();
+  if (trimmed.length < 5) {
+    return {
+      ok: false,
+      error: 'Please enter at least 5 characters before submitting.',
+    };
+  }
+  if (trimmed.length > 1000) {
+    return {
+      ok: false,
+      error: 'Message must be 1000 characters or fewer.',
+    };
+  }
+
+  try {
+    const response = await fetch('/api/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'omit',
+      body: JSON.stringify({
+        category: payload.category,
+        message: trimmed,
+        page_context: payload.pageContext,
+        device_type: getCoarseDeviceType(),
+        app_version: APP_VERSION,
+      }),
+    });
+
+    if (response.ok) {
+      return { ok: true };
+    }
+
+    if (response.status === 404 || response.status === 405) {
+      return {
+        ok: false,
+        error:
+          'Report endpoint is not active on static-only hosting. Use the Vercel site to send reports.',
+      };
+    }
+
+    try {
+      const data = (await response.json()) as { error?: string };
+      return {
+        ok: false,
+        error: data.error || 'Could not submit report. Please try again.',
+      };
+    } catch {
+      return {
+        ok: false,
+        error: 'Could not submit report. Please try again.',
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      error: 'Network error while sending report. Please try again.',
+    };
+  }
+}
+

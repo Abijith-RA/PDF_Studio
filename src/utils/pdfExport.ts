@@ -10,6 +10,11 @@ import {
   type PDFPage,
 } from 'pdf-lib';
 import type { NormalizedRect, PageState } from '../types/pdf';
+import {
+  applyCropToCanvas,
+  decodePngDataUrl,
+  drawPageOverlaysToCanvas,
+} from './canvasOverlayRenderer';
 import { sanitizeFilename, sanitizeWinAnsiText } from './pdfValidation';
 
 interface PdfBox {
@@ -166,46 +171,6 @@ function drawNormalizedText(
   });
 }
 
-const PNG_MAGIC_HEADER = [0x89, 0x50, 0x4e, 0x47] as const;
-
-function decodePngDataUrl(dataUrl: string): Uint8Array {
-  const prefix = 'data:image/png;base64,';
-  if (!dataUrl.startsWith(prefix)) {
-    throw new Error('Invalid PNG stamp data URL.');
-  }
-
-  const base64 = dataUrl.slice(prefix.length);
-  let binary: string;
-  try {
-    binary = atob(base64);
-  } catch {
-    throw new Error('Malformed base64 image data.');
-  }
-
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-
-  const validPng =
-    bytes.length >= PNG_MAGIC_HEADER.length &&
-    PNG_MAGIC_HEADER.every((b, idx) => bytes[idx] === b);
-  if (!validPng) {
-    throw new Error('Image payload is not a valid PNG.');
-  }
-
-  return bytes;
-}
-
-function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Failed to decode stamp image for flattening.'));
-    img.src = dataUrl;
-  });
-}
-
 function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     if (typeof canvas.toBlob === 'function') {
@@ -257,157 +222,20 @@ async function appendFlattenedRedactedPage(
       throw new Error('Could not obtain 2D context for page flattening.');
     }
 
-    const cw = canvas.width;
-    const ch = canvas.height;
-    const bleedPx = PATCH_BLEED_PT * scale;
-
-    // 1. Original Text Background Patches
-    for (const edited of pageState.editedTexts) {
-      ctx.fillStyle = edited.bgColor;
-      ctx.fillRect(
-        edited.originalRect.xRatio * cw - bleedPx,
-        edited.originalRect.yRatio * ch - bleedPx,
-        edited.originalRect.wRatio * cw + bleedPx * 2,
-        edited.originalRect.hRatio * ch + bleedPx * 2,
-      );
-    }
-
-    // 2. Replacement Text
-    for (const edited of pageState.editedTexts) {
-      if (edited.isDeleted || edited.newText.trim().length === 0) {
-        continue;
-      }
-      const safe = sanitizeWinAnsiText(edited.newText);
-      const fontSizePx = Math.max(6, Math.min(144, edited.fontSizeRatio * baseH)) * scale;
-      ctx.save();
-      ctx.fillStyle = edited.color;
-      ctx.font = `${edited.isBold ? '700 ' : ''}${fontSizePx}px Helvetica, Arial, sans-serif`;
-      ctx.textBaseline = 'top';
-      const lines = safe.split('\n');
-      lines.forEach((line, idx) => {
-        if (line) {
-          ctx.fillText(
-            line,
-            edited.xRatio * cw,
-            edited.yRatio * ch + idx * fontSizePx * 1.15,
-          );
-        }
-      });
-      ctx.restore();
-    }
-
-    // 3. Redaction / Whiteout Boxes
-    for (const redaction of pageState.redactions) {
-      ctx.fillStyle = redaction.color;
-      ctx.fillRect(
-        redaction.rect.xRatio * cw,
-        redaction.rect.yRatio * ch,
-        redaction.rect.wRatio * cw,
-        redaction.rect.hRatio * ch,
-      );
-    }
-
-    // 3.5. Translucent Highlights
-    for (const highlight of pageState.highlights) {
-      ctx.save();
-      ctx.globalAlpha = Math.min(0.85, Math.max(0.1, highlight.opacity));
-      ctx.fillStyle = highlight.color;
-      ctx.fillRect(
-        highlight.rect.xRatio * cw,
-        highlight.rect.yRatio * ch,
-        highlight.rect.wRatio * cw,
-        highlight.rect.hRatio * ch,
-      );
-      ctx.restore();
-    }
-
-    // 4. Added Text Overlays
-    for (const overlay of pageState.texts) {
-      const safe = sanitizeWinAnsiText(overlay.text);
-      if (!safe.trim()) {
-        continue;
-      }
-      const fontSizePx = Math.max(6, Math.min(144, overlay.fontSize)) * scale;
-      ctx.save();
-      ctx.fillStyle = overlay.color;
-      ctx.font = `${overlay.isBold ? '700 ' : ''}${fontSizePx}px Helvetica, Arial, sans-serif`;
-      ctx.textBaseline = 'top';
-      const lines = safe.split('\n');
-      lines.forEach((line, idx) => {
-        if (line) {
-          ctx.fillText(
-            line,
-            overlay.xRatio * cw,
-            overlay.yRatio * ch + idx * fontSizePx * 1.2,
-          );
-        }
-      });
-      ctx.restore();
-    }
-
-    // 4.25. Freehand Drawings
-    for (const drawing of pageState.drawings) {
-      if (drawing.points.length < 2) {
-        continue;
-      }
-      ctx.save();
-      ctx.strokeStyle = drawing.color;
-      ctx.lineWidth = Math.max(0.75, Math.min(24, drawing.strokeWidthPt)) * scale;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      ctx.beginPath();
-      ctx.moveTo(drawing.points[0].xRatio * cw, drawing.points[0].yRatio * ch);
-      for (let i = 1; i < drawing.points.length; i += 1) {
-        ctx.lineTo(drawing.points[i].xRatio * cw, drawing.points[i].yRatio * ch);
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // 4.5. Signature & Image Stamps
-    for (const stamp of pageState.stamps) {
-      decodePngDataUrl(stamp.dataUrl);
-      const img = await loadImageElement(stamp.dataUrl);
-      ctx.drawImage(
-        img,
-        stamp.rect.xRatio * cw,
-        stamp.rect.yRatio * ch,
-        stamp.rect.wRatio * cw,
-        stamp.rect.hRatio * ch,
-      );
-    }
+    await drawPageOverlaysToCanvas(ctx, pageState, baseH, scale);
 
     // 5. Crop (if set)
-    let outputCanvas = canvas;
-    let finalWidthPt = baseW;
-    let finalHeightPt = baseH;
+    const cropped = applyCropToCanvas(canvas, pageState.crop, baseW, baseH);
+    cropCanvas = cropped.cropCanvas;
 
-    if (pageState.crop) {
-      const sx = Math.max(0, Math.round(pageState.crop.xRatio * cw));
-      const sy = Math.max(0, Math.round(pageState.crop.yRatio * ch));
-      const sw = Math.max(1, Math.min(cw - sx, Math.round(pageState.crop.wRatio * cw)));
-      const sh = Math.max(1, Math.min(ch - sy, Math.round(pageState.crop.hRatio * ch)));
-
-      cropCanvas = document.createElement('canvas');
-      cropCanvas.width = sw;
-      cropCanvas.height = sh;
-      const cropCtx = cropCanvas.getContext('2d');
-      if (cropCtx) {
-        cropCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-        outputCanvas = cropCanvas;
-        finalWidthPt = Math.max(1, baseW * pageState.crop.wRatio);
-        finalHeightPt = Math.max(1, baseH * pageState.crop.hRatio);
-      }
-    }
-
-    const pngBytes = await canvasToPngBytes(outputCanvas);
+    const pngBytes = await canvasToPngBytes(cropped.canvas);
     const embeddedFlat = await outDoc.embedPng(pngBytes);
-    const flatPage = outDoc.addPage([finalWidthPt, finalHeightPt]);
+    const flatPage = outDoc.addPage([cropped.widthPt, cropped.heightPt]);
     flatPage.drawImage(embeddedFlat, {
       x: 0,
       y: 0,
-      width: finalWidthPt,
-      height: finalHeightPt,
+      width: cropped.widthPt,
+      height: cropped.heightPt,
     });
   } finally {
     canvas.width = 0;

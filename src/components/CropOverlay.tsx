@@ -223,7 +223,7 @@ export function CropOverlay({
     <div
       ref={containerRef}
       onPointerDown={(e) => startHandleDrag('create', e)}
-      className="cursor-crosshair-tool absolute inset-0 z-20 select-none"
+      className="cursor-crosshair-tool touch-none absolute inset-0 z-20 select-none"
     >
       {/* Shaded exterior strips */}
       <div

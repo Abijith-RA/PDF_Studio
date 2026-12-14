@@ -1034,10 +1034,12 @@ export function EditorCanvas({
     toolMode === 'crop' ||
     (toolMode === 'highlight' && highlightSubMode === 'box') ||
     toolMode === 'draw'
-      ? 'cursor-crosshair-tool'
-      : toolMode === 'text' || isTextHighlightActive
-        ? 'cursor-text-tool'
-        : 'cursor-default';
+      ? 'cursor-crosshair-tool touch-none'
+      : dragOverlay !== null
+        ? 'touch-none cursor-grabbing'
+        : toolMode === 'text' || isTextHighlightActive
+          ? 'cursor-text-tool'
+          : 'cursor-default';
 
   const previewDrawRect: NormalizedRect | null = drawBox
     ? clampNormalizedRect({
@@ -1504,7 +1506,7 @@ export function EditorCanvas({
       {/* Scrollable Page Workspace */}
       <div
         ref={scrollContainerRef}
-        className="canvas-desk scrollbar-thin flex flex-1 items-start justify-center overflow-auto p-6 sm:p-10"
+        className="canvas-desk scrollbar-thin flex flex-1 items-start justify-center overflow-auto p-3 sm:p-6 lg:p-10"
       >
         <div
           ref={stageRef}
@@ -1521,6 +1523,7 @@ export function EditorCanvas({
             <div
               ref={textLayerRef}
               onMouseUp={handleTextLayerMouseUp}
+              onPointerUp={handleTextLayerMouseUp}
               style={{ '--total-scale-factor': zoom } as CSSProperties}
               className="textLayer z-[15]"
             />
