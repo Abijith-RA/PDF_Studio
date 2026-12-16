@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -210,6 +211,35 @@ function toHexByte(value: number): string {
     .padStart(2, '0');
 }
 
+let measureCanvasCtx: CanvasRenderingContext2D | null = null;
+
+function measureMaxLineWidthPx(
+  text: string,
+  fontSizePx: number,
+  isBold: boolean,
+): number {
+  const lines = text.split('\n');
+  if (typeof document !== 'undefined') {
+    if (!measureCanvasCtx) {
+      const scratch = document.createElement('canvas');
+      measureCanvasCtx = scratch.getContext('2d');
+    }
+    if (measureCanvasCtx) {
+      measureCanvasCtx.font = `${isBold ? '700 ' : '400 '}${fontSizePx}px Helvetica, Arial, sans-serif`;
+      let maxW = 0;
+      for (const line of lines) {
+        maxW = Math.max(maxW, measureCanvasCtx.measureText(line).width);
+      }
+      return maxW;
+    }
+  }
+  let maxChars = 0;
+  for (const line of lines) {
+    maxChars = Math.max(maxChars, line.length);
+  }
+  return maxChars * fontSizePx * 0.6;
+}
+
 export function EditorCanvas({
   pdfDoc,
   pageState,
@@ -247,6 +277,7 @@ export function EditorCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
   const renderTaskRef = useRef<RenderTask | null>(null);
+  const inlineEditTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [isRendering, setIsRendering] = useState(false);
   const [canvasDims, setCanvasDims] = useState({ width: 612, height: 792 });
@@ -256,6 +287,7 @@ export function EditorCanvas({
   const [textLayerData, setTextLayerData] = useState<CachedTextLayerData | null>(null);
   const [extractedForKey, setExtractedForKey] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<EditTextDraft | null>(null);
+  const [manualEditBoxWidthPx, setManualEditBoxWidthPx] = useState<number | null>(null);
   const [isSamplingBg, setIsSamplingBg] = useState(false);
 
   const [defaultTextSize, setDefaultTextSize] = useState(16);
@@ -326,6 +358,55 @@ export function EditorCanvas({
     editDraft.pageId === pageState.id
       ? editDraft
       : null;
+
+  const activeEditBoxWidthPx = (() => {
+    if (!activeEditDraft) {
+      return null;
+    }
+    const fontSizePx = activeEditDraft.fontSizePt * zoom;
+    const minW = Math.min(
+      canvasDims.width - 8,
+      Math.max(
+        activeEditDraft.originalRect.wRatio * canvasDims.width,
+        canvasDims.width * 0.14,
+        140,
+      ),
+    );
+    const maxW = Math.max(
+      minW,
+      (1 - activeEditDraft.xRatio) * canvasDims.width - 8,
+    );
+    const measuredW =
+      measureMaxLineWidthPx(
+        activeEditDraft.newText,
+        fontSizePx,
+        activeEditDraft.isBold,
+      ) + 28;
+    return Math.min(maxW, Math.max(minW, measuredW, manualEditBoxWidthPx ?? 0));
+  })();
+
+  useLayoutEffect(() => {
+    const el = inlineEditTextareaRef.current;
+    if (!el || !activeEditDraft) {
+      return;
+    }
+    const fontSizePx = activeEditDraft.fontSizePt * zoom;
+    const maxH = Math.max(
+      fontSizePx * 2,
+      (1 - activeEditDraft.yRatio) * canvasDims.height - 6,
+    );
+    el.style.height = 'auto';
+    const nextH = Math.min(
+      maxH,
+      Math.max(Math.ceil(fontSizePx * 1.25), el.scrollHeight),
+    );
+    el.style.height = `${nextH}px`;
+  }, [
+    activeEditDraft,
+    activeEditBoxWidthPx,
+    canvasDims.height,
+    zoom,
+  ]);
 
   // Measure scroll viewport width for "Fit Width"
   useEffect(() => {
@@ -1054,6 +1135,7 @@ export function EditorCanvas({
     );
 
     setIsSamplingBg(false);
+    setManualEditBoxWidthPx(null);
     setEditDraft({
       pageId: pageState.id,
       detectedId: item.id,
@@ -1101,6 +1183,7 @@ export function EditorCanvas({
     });
 
     setEditDraft(null);
+    setManualEditBoxWidthPx(null);
     setIsSamplingBg(false);
   };
 
@@ -1128,6 +1211,7 @@ export function EditorCanvas({
     });
 
     setEditDraft(null);
+    setManualEditBoxWidthPx(null);
     setIsSamplingBg(false);
   };
 
@@ -1137,6 +1221,7 @@ export function EditorCanvas({
     }
     onResetEditedText(activeEditDraft.detectedId);
     setEditDraft(null);
+    setManualEditBoxWidthPx(null);
     setIsSamplingBg(false);
   };
 
@@ -1713,7 +1798,7 @@ export function EditorCanvas({
                 }
                 aria-label="Overlay text content"
                 placeholder="Enter text..."
-                className="w-48 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-base text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400 sm:w-64 md:text-xs"
+                className="min-w-44 flex-1 max-w-xl rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-base text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white dark:focus:border-blue-400 sm:min-w-72 md:text-xs"
               />
               <label className="flex items-center gap-1.5">
                 <span className="text-slate-500 dark:text-slate-400">Size</span>
@@ -2910,10 +2995,20 @@ export function EditorCanvas({
                 className="pointer-events-none absolute z-[19]"
               />
               <textarea
+                ref={inlineEditTextareaRef}
                 autoFocus
-                rows={Math.max(1, activeEditDraft.newText.split('\n').length)}
+                rows={1}
                 value={activeEditDraft.newText}
                 onPointerDown={(e) => e.stopPropagation()}
+                onPointerUp={(e) => {
+                  const measured = e.currentTarget.offsetWidth;
+                  if (
+                    activeEditBoxWidthPx !== null &&
+                    Math.abs(measured - activeEditBoxWidthPx) > 4
+                  ) {
+                    setManualEditBoxWidthPx(measured);
+                  }
+                }}
                 onChange={(e) =>
                   setEditDraft((prev) =>
                     prev ? { ...prev, newText: e.target.value } : null,
@@ -2926,6 +3021,7 @@ export function EditorCanvas({
                   } else if (e.key === 'Escape') {
                     e.preventDefault();
                     setEditDraft(null);
+                    setManualEditBoxWidthPx(null);
                     setIsSamplingBg(false);
                   }
                 }}
@@ -2933,8 +3029,13 @@ export function EditorCanvas({
                 style={{
                   left: `${activeEditDraft.xRatio * 100}%`,
                   top: `${activeEditDraft.yRatio * 100}%`,
+                  width:
+                    activeEditBoxWidthPx !== null
+                      ? `${activeEditBoxWidthPx}px`
+                      : undefined,
                   minWidth: `${Math.max(activeEditDraft.originalRect.wRatio * 100, 14)}%`,
-                  maxWidth: `${Math.max(20, (1 - activeEditDraft.xRatio) * 100 - 2)}%`,
+                  maxWidth: `${Math.max(20, (1 - activeEditDraft.xRatio) * 100 - 1.5)}%`,
+                  maxHeight: `${Math.max(20, (1 - activeEditDraft.yRatio) * 100 - 1)}%`,
                   fontSize: `${activeEditDraft.fontSizePt * zoom}px`,
                   lineHeight: 1.15,
                   color: activeEditDraft.color,
@@ -2942,7 +3043,7 @@ export function EditorCanvas({
                   fontWeight: activeEditDraft.isBold ? 700 : 400,
                   fontFamily: 'Helvetica, Arial, sans-serif',
                 }}
-                className="absolute z-30 resize-none overflow-hidden rounded-[2px] px-0.5 py-0 outline-2 outline-blue-600 focus:outline-2 focus:outline-blue-600"
+                className="scrollbar-thin absolute z-30 resize overflow-y-auto rounded-[2px] px-0.5 py-0 outline-2 outline-blue-600 focus:outline-2 focus:outline-blue-600"
               />
             </>
           )}
