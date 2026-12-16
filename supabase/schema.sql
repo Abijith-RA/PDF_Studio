@@ -58,3 +58,140 @@ create index if not exists idx_user_reports_created_at_desc
 alter table public.user_reports enable row level security;
 
 revoke all on table public.user_reports from anon, authenticated, public;
+
+-- Ephemeral durable rate-limit bucket table (stores ONLY daily-rotated one-way HMAC hashes, never raw IPs)
+create table if not exists public.rate_limits (
+  bucket_key text primary key,
+  window_start timestamptz not null default now(),
+  hit_count integer not null default 1
+);
+
+alter table public.rate_limits enable row level security;
+
+revoke all on table public.rate_limits from anon, authenticated, public;
+
+-- Durable rate-limited, retention-pruned, row-capped log insertion
+create or replace function public.guarded_insert_app_log(
+  p_bucket_key text,
+  p_level text,
+  p_event text,
+  p_page_count integer,
+  p_error_code text,
+  p_device_type text,
+  p_app_version text
+)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_count integer;
+  v_window timestamptz;
+  v_total_rows integer;
+begin
+  -- Clean stale rate buckets older than 1 day
+  delete from public.rate_limits where window_start < now() - interval '1 day';
+
+  -- Durable 60-second sliding/fixed window per daily IP HMAC (max 30/min)
+  select hit_count, window_start
+    into v_count, v_window
+    from public.rate_limits
+   where bucket_key = p_bucket_key
+     for update;
+
+  if not found or v_window < now() - interval '60 seconds' then
+    insert into public.rate_limits (bucket_key, window_start, hit_count)
+    values (p_bucket_key, now(), 1)
+    on conflict (bucket_key) do update
+      set window_start = now(), hit_count = 1;
+  elsif v_count >= 30 then
+    return 'rate_limited';
+  else
+    update public.rate_limits
+       set hit_count = hit_count + 1
+     where bucket_key = p_bucket_key;
+  end if;
+
+  -- Enforce 30-day retention automatically and cap app_logs at 50,000 rows
+  delete from public.app_logs where created_at < now() - interval '30 days';
+
+  select count(*) into v_total_rows from public.app_logs;
+  if v_total_rows >= 50000 then
+    delete from public.app_logs
+     where id in (
+       select id from public.app_logs
+       order by created_at asc
+       limit (v_total_rows - 49900)
+     );
+  end if;
+
+  insert into public.app_logs (
+    level, event, page_count, error_code, device_type, app_version
+  ) values (
+    p_level, p_event, p_page_count, p_error_code, p_device_type, p_app_version
+  );
+
+  return 'ok';
+end;
+$$;
+
+revoke all on function public.guarded_insert_app_log(text, text, text, integer, text, text, text) from public, anon, authenticated;
+grant execute on function public.guarded_insert_app_log(text, text, text, integer, text, text, text) to service_role;
+
+-- Durable rate-limited, row-capped user report insertion
+create or replace function public.guarded_insert_user_report(
+  p_bucket_key text,
+  p_category text,
+  p_message text,
+  p_page_context text,
+  p_device_type text,
+  p_app_version text
+)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_count integer;
+  v_window timestamptz;
+  v_total_rows integer;
+begin
+  select hit_count, window_start
+    into v_count, v_window
+    from public.rate_limits
+   where bucket_key = p_bucket_key
+     for update;
+
+  if not found or v_window < now() - interval '5 minutes' then
+    insert into public.rate_limits (bucket_key, window_start, hit_count)
+    values (p_bucket_key, now(), 1)
+    on conflict (bucket_key) do update
+      set window_start = now(), hit_count = 1;
+  elsif v_count >= 5 then
+    return 'rate_limited';
+  else
+    update public.rate_limits
+       set hit_count = hit_count + 1
+     where bucket_key = p_bucket_key;
+  end if;
+
+  -- Enforce hard cap on user_reports (max 2,000 rows) to prevent unbounded storage abuse
+  select count(*) into v_total_rows from public.user_reports;
+  if v_total_rows >= 2000 then
+    return 'cap_reached';
+  end if;
+
+  insert into public.user_reports (
+    category, message, page_context, device_type, app_version
+  ) values (
+    p_category, p_message, p_page_context, p_device_type, p_app_version
+  );
+
+  return 'ok';
+end;
+$$;
+
+revoke all on function public.guarded_insert_user_report(text, text, text, text, text, text) from public, anon, authenticated;
+grant execute on function public.guarded_insert_user_report(text, text, text, text, text, text) to service_role;

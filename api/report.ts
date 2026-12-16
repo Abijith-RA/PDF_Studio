@@ -3,11 +3,12 @@ import {
   ALLOWED_DEVICES,
   APP_VERSION_REGEX,
   createInMemoryRateLimiter,
-  getEphemeralRateKey,
-  insertIntoSupabaseTable,
+  getDailyRateKey,
+  insertWithGuardedRpcOrFallback,
   isSameOriginRequest,
   readBoundedBody,
   sendJson,
+  verifySignedApiToken,
 } from './_shared.ts';
 
 const MAX_BODY_BYTES = 4096;
@@ -43,8 +44,26 @@ function sanitizeReportMessage(raw: string): string {
     if (code === undefined) {
       continue;
     }
-    if (ch === '\n' || ch === '\t' || (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f))) {
-      cleaned += ch;
+    // Strip control & directional-override characters
+    if (
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      continue;
+    }
+    if (
+      ch === '\n' ||
+      ch === '\t' ||
+      (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f))
+    ) {
+      // Neutralize raw HTML angle brackets while keeping text readable
+      if (ch === '<') {
+        cleaned += '‹';
+      } else if (ch === '>') {
+        cleaned += '›';
+      } else {
+        cleaned += ch;
+      }
     }
   }
   return cleaned.trim();
@@ -109,13 +128,21 @@ export default async function handler(
     return;
   }
 
+  if (!verifySignedApiToken(req, { singleUse: true })) {
+    sendJson(res, 403, {
+      ok: false,
+      error: 'Invalid or expired security token. Please try submitting again.',
+    });
+    return;
+  }
+
   const contentType = req.headers['content-type'] ?? '';
   if (!contentType.toLowerCase().includes('application/json')) {
     sendJson(res, 415, { ok: false, error: 'Unsupported media type' });
     return;
   }
 
-  const rateKey = getEphemeralRateKey(req);
+  const rateKey = getDailyRateKey(req, 'report');
   if (isRateLimited(rateKey)) {
     sendJson(res, 429, {
       ok: false,
@@ -154,7 +181,20 @@ export default async function handler(
   }
 
   try {
-    const result = await insertIntoSupabaseTable('user_reports', validated);
+    const result = await insertWithGuardedRpcOrFallback({
+      rpcName: 'guarded_insert_user_report',
+      rpcParams: {
+        p_bucket_key: rateKey,
+        p_category: validated.category,
+        p_message: validated.message,
+        p_page_context: validated.page_context,
+        p_device_type: validated.device_type,
+        p_app_version: validated.app_version,
+      },
+      tableName: 'user_reports',
+      row: validated,
+    });
+
     if (!result.configured) {
       sendJson(res, 503, {
         ok: false,
@@ -163,7 +203,23 @@ export default async function handler(
       return;
     }
 
-    if (!result.ok) {
+    if (result.status === 'rate_limited') {
+      sendJson(res, 429, {
+        ok: false,
+        error: 'Too many reports submitted. Please wait a few minutes.',
+      });
+      return;
+    }
+
+    if (result.status === 'cap_reached') {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'Report inbox capacity reached. Please try again later.',
+      });
+      return;
+    }
+
+    if (result.status !== 'ok') {
       sendJson(res, 502, { ok: false, error: 'Failed to save report upstream.' });
       return;
     }

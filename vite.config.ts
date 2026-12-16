@@ -5,6 +5,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import apiLogHandler from './api/log.ts';
 import apiReportHandler from './api/report.ts';
+import apiTokenHandler from './api/token.ts';
 
 function localApiLogPlugin(): Plugin {
   const projectRoot = fileURLToPath(new URL('.', import.meta.url));
@@ -26,6 +27,9 @@ function localApiLogPlugin(): Plugin {
       process.env.SUPABASE_SERVICE_ROLE_KEY = localEnv.SUPABASE_SERVICE_ROLE_KEY;
     }
 
+    middlewares.use('/api/token', (req, res) => {
+      void apiTokenHandler(req, res);
+    });
     middlewares.use('/api/log', (req, res) => {
       void apiLogHandler(req, res);
     });

@@ -3,11 +3,12 @@ import {
   ALLOWED_DEVICES,
   APP_VERSION_REGEX,
   createInMemoryRateLimiter,
-  getEphemeralRateKey,
-  insertIntoSupabaseTable,
+  getDailyRateKey,
+  insertWithGuardedRpcOrFallback,
   isSameOriginRequest,
   readBoundedBody,
   sendJson,
+  verifySignedApiToken,
 } from './_shared.ts';
 
 const MAX_BODY_BYTES = 2048;
@@ -123,13 +124,18 @@ export default async function handler(
     return;
   }
 
+  if (!verifySignedApiToken(req)) {
+    sendJson(res, 403, { ok: false, error: 'Invalid or expired request token' });
+    return;
+  }
+
   const contentType = req.headers['content-type'] ?? '';
   if (!contentType.toLowerCase().includes('application/json')) {
     sendJson(res, 415, { ok: false, error: 'Unsupported media type' });
     return;
   }
 
-  const rateKey = getEphemeralRateKey(req);
+  const rateKey = getDailyRateKey(req, 'log');
   if (isRateLimited(rateKey)) {
     sendJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
     return;
@@ -162,13 +168,32 @@ export default async function handler(
   }
 
   try {
-    const result = await insertIntoSupabaseTable('app_logs', validated);
+    const result = await insertWithGuardedRpcOrFallback({
+      rpcName: 'guarded_insert_app_log',
+      rpcParams: {
+        p_bucket_key: rateKey,
+        p_level: validated.level,
+        p_event: validated.event,
+        p_page_count: validated.page_count,
+        p_error_code: validated.error_code,
+        p_device_type: validated.device_type,
+        p_app_version: validated.app_version,
+      },
+      tableName: 'app_logs',
+      row: validated,
+    });
+
     if (!result.configured) {
       sendJson(res, 202, { ok: true, stored: false });
       return;
     }
 
-    if (!result.ok) {
+    if (result.status === 'rate_limited' || result.status === 'cap_reached') {
+      sendJson(res, 429, { ok: false, error: 'Rate limit exceeded' });
+      return;
+    }
+
+    if (result.status !== 'ok') {
       sendJson(res, 502, { ok: false, error: 'Telemetry upstream error' });
       return;
     }

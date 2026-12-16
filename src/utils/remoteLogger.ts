@@ -37,10 +37,64 @@ interface RemoteLogPayload {
 const APP_VERSION = '1.0.0';
 const MAX_SESSION_EVENTS = 25;
 const DEDUP_WINDOW_MS = 2000;
+const TOKEN_CACHE_TTL_MS = 8 * 60 * 1000;
 
 let sessionEventCount = 0;
 let lastSignature = '';
 let lastSentAt = 0;
+let cachedToken: string | null = null;
+let cachedTokenExpiresAt = 0;
+let inFlightTokenPromise: Promise<{ ok: true; token: string } | { ok: false; status?: number }> | null = null;
+
+async function fetchApiToken(
+  forceFresh = false,
+): Promise<{ ok: true; token: string } | { ok: false; status?: number }> {
+  const now = Date.now();
+  if (!forceFresh && cachedToken && now < cachedTokenExpiresAt) {
+    return { ok: true, token: cachedToken };
+  }
+
+  if (!forceFresh && inFlightTokenPromise) {
+    return inFlightTokenPromise;
+  }
+
+  const requestPromise = (async (): Promise<
+    { ok: true; token: string } | { ok: false; status?: number }
+  > => {
+    try {
+      const response = await fetch('/api/token', {
+        method: 'GET',
+        credentials: 'omit',
+        cache: 'no-store',
+      });
+      if (!response.ok) {
+        return { ok: false, status: response.status };
+      }
+      const data = (await response.json()) as { ok?: boolean; token?: unknown };
+      if (!data.ok || typeof data.token !== 'string' || data.token.length === 0) {
+        return { ok: false, status: response.status };
+      }
+      if (!forceFresh) {
+        cachedToken = data.token;
+        cachedTokenExpiresAt = Date.now() + TOKEN_CACHE_TTL_MS;
+      }
+      return { ok: true, token: data.token };
+    } catch {
+      return { ok: false };
+    }
+  })();
+
+  if (!forceFresh) {
+    inFlightTokenPromise = requestPromise;
+    void requestPromise.finally(() => {
+      if (inFlightTokenPromise === requestPromise) {
+        inFlightTokenPromise = null;
+      }
+    });
+  }
+
+  return requestPromise;
+}
 
 function getCoarseDeviceType(): 'mobile' | 'tablet' | 'desktop' {
   if (typeof window === 'undefined') {
@@ -126,19 +180,30 @@ export function logAppEvent(payload: RemoteLogPayload): void {
     app_version: APP_VERSION,
   });
 
-  try {
-    void fetch('/api/log', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-      keepalive: true,
-      credentials: 'omit',
-    }).catch(() => {
+  void (async () => {
+    try {
+      const tokenResult = await fetchApiToken(false);
+      if (!tokenResult.ok) {
+        return;
+      }
+      const response = await fetch('/api/log', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Studio-Token': tokenResult.token,
+        },
+        body,
+        keepalive: true,
+        credentials: 'omit',
+      });
+      if (response.status === 403) {
+        cachedToken = null;
+        cachedTokenExpiresAt = 0;
+      }
+    } catch {
       // Ignore network/404 errors on static hosting (GitHub Pages / local preview)
-    });
-  } catch {
-    // Ignore synchronous fetch restrictions
-  }
+    }
+  })();
 }
 
 export type ReportCategory = 'bug' | 'feature' | 'ui' | 'other';
@@ -176,9 +241,33 @@ export async function submitUserReport(payload: {
   }
 
   try {
+    const tokenResult = await fetchApiToken(true);
+    if (!tokenResult.ok) {
+      if (tokenResult.status === 404 || tokenResult.status === 405) {
+        return {
+          ok: false,
+          error:
+            'Report endpoint is not active on static-only hosting. Use the Vercel site to send reports.',
+        };
+      }
+      if (tokenResult.status === 429) {
+        return {
+          ok: false,
+          error: 'Too many requests. Please wait a minute and try again.',
+        };
+      }
+      return {
+        ok: false,
+        error: 'Could not verify request session. Please refresh and try again.',
+      };
+    }
+
     const response = await fetch('/api/report', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Studio-Token': tokenResult.token,
+      },
       credentials: 'omit',
       body: JSON.stringify({
         category: payload.category,
