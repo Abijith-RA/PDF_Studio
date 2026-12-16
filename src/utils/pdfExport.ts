@@ -402,7 +402,7 @@ function applyPageEdits(
   }
 }
 
-function shouldFlattenPage(page: PageState): boolean {
+export function shouldFlattenPage(page: PageState): boolean {
   return (
     page.redactions.length > 0 ||
     page.editedTexts.length > 0 ||

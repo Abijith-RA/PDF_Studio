@@ -7,6 +7,7 @@ import {
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 import { EditorCanvas } from './components/EditorCanvas';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ExportModal } from './components/ExportModal';
 import { ExtractModal } from './components/ExtractModal';
 import { ReportModal } from './components/ReportModal';
 import { SignatureModal } from './components/SignatureModal';
@@ -40,6 +41,7 @@ import {
 import {
   exportEditedPdf,
   extractPagesPdf,
+  shouldFlattenPage,
   triggerSecureDownload,
 } from './utils/pdfExport';
 import {
@@ -154,6 +156,7 @@ export function App() {
     canUndo,
     canRedo,
     resetHistory,
+    pruneHistory,
   } = useHistory<DocumentSnapshot>([]);
 
   const [activePageIndex, setActivePageIndex] = useState(0);
@@ -165,6 +168,7 @@ export function App() {
   const [zoom, setZoom] = useState(1.1);
   const [outputFilename, setOutputFilename] = useState('edited-document.pdf');
   const [isExtractModalOpen, setIsExtractModalOpen] = useState(false);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isSignatureModalOpen, setIsSignatureModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -194,6 +198,55 @@ export function App() {
     }
   }, []);
 
+  const pruneOrphanedSources = useCallback(
+    (nextPages: PageState[]) => {
+      const activeIds = new Set(nextPages.map((page) => page.sourceId));
+      const docsToDestroy: PDFDocumentProxy[] = [];
+      const nextDocsRef: Record<string, PDFDocumentProxy> = {};
+      let docsChanged = false;
+
+      for (const [id, doc] of Object.entries(sourcePdfDocsRef.current)) {
+        if (activeIds.has(id)) {
+          nextDocsRef[id] = doc;
+        } else {
+          docsToDestroy.push(doc);
+          docsChanged = true;
+        }
+      }
+
+      if (docsChanged) {
+        sourcePdfDocsRef.current = nextDocsRef;
+        setSourcePdfDocs(nextDocsRef);
+        for (const doc of docsToDestroy) {
+          void destroyPdfDocument(doc);
+        }
+      }
+
+      setSourceBytesMap((prev) => {
+        let bytesChanged = false;
+        const nextBytes: Record<string, ArrayBuffer> = {};
+        for (const [id, buf] of Object.entries(prev)) {
+          if (activeIds.has(id)) {
+            nextBytes[id] = buf;
+          } else {
+            bytesChanged = true;
+          }
+        }
+        return bytesChanged ? nextBytes : prev;
+      });
+
+      if (docsChanged) {
+        pruneHistory((snapshot) => {
+          const filtered = snapshot.filter((page) =>
+            activeIds.has(page.sourceId),
+          );
+          return filtered.length > 0 ? filtered : null;
+        });
+      }
+    },
+    [pruneHistory],
+  );
+
   useEffect(() => {
     return () => {
       loadSeqRef.current += 1;
@@ -214,6 +267,7 @@ export function App() {
     setUploadError(null);
     setOutputFilename('edited-document.pdf');
     setIsExtractModalOpen(false);
+    setIsExportModalOpen(false);
     setIsSignatureModalOpen(false);
     setIsTwoSidePreview(false);
     setIsMobileSidebarOpen(false);
@@ -382,6 +436,7 @@ export function App() {
         setToolMode('view');
         setIsTwoSidePreview(false);
         setIsMobileSidebarOpen(false);
+        setIsExportModalOpen(false);
         setZoom(getInitialResponsiveZoom());
 
         const baseName = file.name.replace(/\.pdf$/i, '');
@@ -449,10 +504,11 @@ export function App() {
         return;
       }
 
-      const existingBytes = Object.values(sourceBytesMap).reduce(
-        (sum, buf) => sum + buf.byteLength,
-        0,
-      );
+      const activeSourceIds = new Set(pages.map((page) => page.sourceId));
+      let existingBytes = 0;
+      for (const sourceId of activeSourceIds) {
+        existingBytes += sourceBytesMap[sourceId]?.byteLength ?? 0;
+      }
       if (existingBytes + file.size > MAX_TOTAL_SOURCE_BYTES) {
         const msg = 'Combined PDFs exceed the 200 MB browser memory limit.';
         pushToast('error', msg);
@@ -526,7 +582,7 @@ export function App() {
         setIsMergingFile(false);
       }
     },
-    [loadPdfSource, pages.length, pushToast, setPages, sourceBytesMap],
+    [loadPdfSource, pages, pushToast, setPages, sourceBytesMap],
   );
 
   const handleMergeInputChange = useCallback(
@@ -686,10 +742,11 @@ export function App() {
 
         if (!doc) {
           const buffer = await createBlankPdfPageBuffer(widthPt, heightPt, color);
-          const existingBytes = Object.values(sourceBytesMap).reduce(
-            (sum, buf) => sum + buf.byteLength,
-            0,
-          );
+          const activeSourceIds = new Set(pages.map((page) => page.sourceId));
+          let existingBytes = 0;
+          for (const sourceId of activeSourceIds) {
+            existingBytes += sourceBytesMap[sourceId]?.byteLength ?? 0;
+          }
           if (existingBytes + buffer.byteLength > MAX_TOTAL_SOURCE_BYTES) {
             pushToast('error', 'Document memory limit reached.');
             return;
@@ -746,7 +803,7 @@ export function App() {
     },
     [
       isAddingBlankPage,
-      pages.length,
+      pages,
       pushToast,
       safeActivePageIndex,
       setPages,
@@ -862,7 +919,9 @@ export function App() {
         return;
       }
 
-      setPages((prev) => prev.filter((_, idx) => idx !== index));
+      const remaining = pages.filter((_, idx) => idx !== index);
+      setPages(remaining);
+      pruneOrphanedSources(remaining);
       setActivePageIndex((curr) => {
         if (curr > index) {
           return curr - 1;
@@ -876,7 +935,7 @@ export function App() {
       setSelectedOverlay(null);
       pushToast('info', `Removed page ${index + 1}.`);
     },
-    [pages.length, pushToast, resetWorkspace, setPages],
+    [pages, pruneOrphanedSources, pushToast, resetWorkspace, setPages],
   );
 
   const handleDeleteSelectedPages = useCallback(() => {
@@ -891,7 +950,9 @@ export function App() {
     }
 
     const removedCount = selectedForExtract.size;
-    setPages((prev) => prev.filter((_, idx) => !selectedForExtract.has(idx)));
+    const remaining = pages.filter((_, idx) => !selectedForExtract.has(idx));
+    setPages(remaining);
+    pruneOrphanedSources(remaining);
     setActivePageIndex((curr) => {
       const remainingBefore = Array.from({ length: curr }, (_, idx) => idx).filter(
         (idx) => !selectedForExtract.has(idx),
@@ -905,7 +966,14 @@ export function App() {
       'info',
       `Removed ${removedCount} page${removedCount === 1 ? '' : 's'}.`,
     );
-  }, [pages.length, pushToast, resetWorkspace, selectedForExtract, setPages]);
+  }, [
+    pages,
+    pruneOrphanedSources,
+    pushToast,
+    resetWorkspace,
+    selectedForExtract,
+    setPages,
+  ]);
 
   const handleToggleExtractSelect = useCallback((index: number) => {
     setSelectedForExtract((prev) => {
@@ -1220,6 +1288,7 @@ export function App() {
           const removeSet = new Set(indices);
           const remaining = pages.filter((_, idx) => !removeSet.has(idx));
           setPages(remaining);
+          pruneOrphanedSources(remaining);
           setActivePageIndex((curr) => Math.min(curr, Math.max(0, remaining.length - 1)));
           setSelectedForExtract(new Set());
           setSelectedOverlay(null);
@@ -1250,53 +1319,63 @@ export function App() {
         );
       }
     },
-    [outputFilename, pages, pushToast, setPages, sourceBytesMap, sourcePdfDocs],
+    [
+      outputFilename,
+      pages,
+      pruneOrphanedSources,
+      pushToast,
+      setPages,
+      sourceBytesMap,
+      sourcePdfDocs,
+    ],
   );
 
-  const handleExport = useCallback(async () => {
-    if (Object.keys(sourceBytesMap).length === 0 || pages.length === 0) {
-      return;
-    }
+  const handleExport = useCallback(
+    async (targetFilename?: string) => {
+      if (Object.keys(sourceBytesMap).length === 0 || pages.length === 0) {
+        return;
+      }
 
-    setIsExporting(true);
-    try {
-      const safeName = sanitizeFilename(outputFilename);
-      setOutputFilename(safeName);
-      const exportedBytes = await exportEditedPdf(
-        sourceBytesMap,
-        pages,
-        sourcePdfDocs,
-      );
-      const hasFlattenedPages = pages.some(
-        (p) => p.redactions.length > 0 || p.editedTexts.length > 0,
-      );
-      triggerSecureDownload(exportedBytes, safeName);
-      pushToast(
-        'success',
-        hasFlattenedPages
-          ? `Exported ${safeName} (redacted pages flattened securely).`
-          : `Clean PDF downloaded as ${safeName}.`,
-      );
-      logAppEvent({
-        level: 'info',
-        event: 'pdf_exported',
-        page_count: pages.length,
-      });
-    } catch (err: unknown) {
-      logAppEvent({
-        level: 'error',
-        event: 'pdf_export_error',
-        page_count: pages.length,
-        error_code: classifyRuntimeError(err, 'ExportFailed'),
-      });
-      pushToast(
-        'error',
-        err instanceof Error ? err.message : 'Failed to export PDF.',
-      );
-    } finally {
-      setIsExporting(false);
-    }
-  }, [outputFilename, pages, pushToast, sourceBytesMap, sourcePdfDocs]);
+      setIsExporting(true);
+      try {
+        const safeName = sanitizeFilename(targetFilename ?? outputFilename);
+        setOutputFilename(safeName);
+        const exportedBytes = await exportEditedPdf(
+          sourceBytesMap,
+          pages,
+          sourcePdfDocs,
+        );
+        const hasFlattenedPages = pages.some((page) => shouldFlattenPage(page));
+        triggerSecureDownload(exportedBytes, safeName);
+        setIsExportModalOpen(false);
+        pushToast(
+          'success',
+          hasFlattenedPages
+            ? `Exported ${safeName} (modified pages flattened securely).`
+            : `Clean PDF downloaded as ${safeName}.`,
+        );
+        logAppEvent({
+          level: 'info',
+          event: 'pdf_exported',
+          page_count: pages.length,
+        });
+      } catch (err: unknown) {
+        logAppEvent({
+          level: 'error',
+          event: 'pdf_export_error',
+          page_count: pages.length,
+          error_code: classifyRuntimeError(err, 'ExportFailed'),
+        });
+        pushToast(
+          'error',
+          err instanceof Error ? err.message : 'Failed to export PDF.',
+        );
+      } finally {
+        setIsExporting(false);
+      }
+    },
+    [outputFilename, pages, pushToast, sourceBytesMap, sourcePdfDocs],
+  );
 
   // Global keyboard shortcuts (Ctrl+Z / Ctrl+Y / Ctrl+S / Escape / Delete)
   useEffect(() => {
@@ -1306,6 +1385,10 @@ export function App() {
 
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
+        if (isExportModalOpen && !isExporting) {
+          setIsExportModalOpen(false);
+          return;
+        }
         if (isExtractModalOpen) {
           setIsExtractModalOpen(false);
           return;
@@ -1341,7 +1424,7 @@ export function App() {
       const modKey = event.ctrlKey || event.metaKey;
       if (modKey && event.key.toLowerCase() === 's') {
         event.preventDefault();
-        void handleExport();
+        setIsExportModalOpen(true);
         return;
       }
 
@@ -1392,8 +1475,9 @@ export function App() {
     handleDeleteRedaction,
     handleDeleteStamp,
     handleDeleteTextOverlay,
-    handleExport,
     handleResetEditedText,
+    isExportModalOpen,
+    isExporting,
     isExtractModalOpen,
     isReportModalOpen,
     isSignatureModalOpen,
@@ -1445,16 +1529,8 @@ export function App() {
             onOpenSignatureModal={() => setIsSignatureModalOpen(true)}
             onOpenExtractModal={() => setIsExtractModalOpen(true)}
             extractSelectionCount={selectedForExtract.size}
-            outputFilename={outputFilename}
-            onOutputFilenameChange={setOutputFilename}
-            onOutputFilenameBlur={() =>
-              setOutputFilename((prev) => sanitizeFilename(prev))
-            }
-            onExport={() => void handleExport()}
+            onExport={() => setIsExportModalOpen(true)}
             isExporting={isExporting}
-            themeMode={themeMode}
-            resolvedTheme={resolvedTheme}
-            onCycleTheme={cycleTheme}
             pageCount={pages.length}
             activePageNumber={safeActivePageIndex + 1}
             onPrevPage={() => {
@@ -1473,7 +1549,6 @@ export function App() {
               setIsTwoSidePreview((prev) => !prev);
               setSelectedOverlay(null);
             }}
-            onOpenReport={() => setIsReportModalOpen(true)}
           />
 
           <div className="relative flex flex-1 overflow-hidden">
@@ -1575,6 +1650,17 @@ export function App() {
               preselectedIndices={Array.from(selectedForExtract)}
               onClose={() => setIsExtractModalOpen(false)}
               onExtract={handleExtractPages}
+            />
+          )}
+
+          {isExportModalOpen && (
+            <ExportModal
+              initialFilename={outputFilename}
+              pageCount={pages.length}
+              hasFlattenedPages={pages.some((page) => shouldFlattenPage(page))}
+              isExporting={isExporting}
+              onClose={() => setIsExportModalOpen(false)}
+              onConfirmExport={handleExport}
             />
           )}
 

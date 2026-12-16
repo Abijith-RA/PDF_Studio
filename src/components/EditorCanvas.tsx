@@ -51,7 +51,10 @@ import type {
   SelectedOverlayRef,
   TextOverlay,
 } from '../types/pdf';
-import { extractPageTextItems } from '../utils/pdfTextExtractor';
+import {
+  extractPageTextItems,
+  getContrastingTextHex,
+} from '../utils/pdfTextExtractor';
 import { clampNormalizedRect } from '../utils/pdfValidation';
 import {
   applyDeltaToSelection,
@@ -315,7 +318,7 @@ export function EditorCanvas({
 
   const groupCount = countGroupSelection(groupSelection);
 
-  const renderKey = `${pageState.originalIndex}-${pageState.rotation}-${zoom}`;
+  const renderKey = `${pageState.sourceId}-${pageState.originalIndex}-${pageState.rotation}-${zoom}`;
   const hasExtractedCurrentRender = extractedForKey === renderKey;
   const activeEditDraft =
     toolMode === 'edit-text' &&
@@ -460,6 +463,7 @@ export function EditorCanvas({
     };
   }, [
     pdfDoc,
+    pageState.sourceId,
     pageState.originalIndex,
     pageState.rotation,
     zoom,
@@ -1064,7 +1068,7 @@ export function EditorCanvas({
             Math.min(144, Math.round(existing.fontSizeRatio * pageBaseDims.heightPt)),
           )
         : defaultFontPt,
-      color: existing?.color ?? '#000000',
+      color: existing?.color ?? getContrastingTextHex(item.sampledBgHex),
       bgColor: existing?.bgColor ?? item.sampledBgHex,
       isBold: existing?.isBold ?? false,
       hasExistingEdit: Boolean(existing),
@@ -2306,8 +2310,9 @@ export function EditorCanvas({
                           fontSize: `${item.fontSizeRatio * canvasDims.height}px`,
                           lineHeight: 1.1,
                           fontFamily: 'Helvetica, Arial, sans-serif',
+                          color: getContrastingTextHex(item.sampledBgHex),
                         }}
-                        className="pointer-events-none absolute z-[9] whitespace-pre font-normal text-slate-900 ring-1 ring-blue-600"
+                        className="pointer-events-none absolute z-[9] whitespace-pre font-normal ring-1 ring-blue-600"
                       >
                         {item.originalText}
                       </div>

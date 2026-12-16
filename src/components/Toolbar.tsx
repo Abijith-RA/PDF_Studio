@@ -8,7 +8,6 @@ import {
   Eraser,
   FilePlus,
   FilePlus2,
-  Flag,
   Highlighter,
   Loader2,
   Maximize2,
@@ -26,9 +25,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { ResolvedTheme, ThemeMode } from '../hooks/useTheme';
 import type { EditorToolMode } from '../types/pdf';
-import { ThemeToggle } from './ThemeToggle';
 
 interface ToolbarProps {
   toolMode: EditorToolMode;
@@ -47,14 +44,8 @@ interface ToolbarProps {
   onOpenSignatureModal: () => void;
   onOpenExtractModal: () => void;
   extractSelectionCount: number;
-  outputFilename: string;
-  onOutputFilenameChange: (name: string) => void;
-  onOutputFilenameBlur: () => void;
   onExport: () => void;
   isExporting: boolean;
-  themeMode: ThemeMode;
-  resolvedTheme: ResolvedTheme;
-  onCycleTheme: () => void;
   pageCount: number;
   activePageNumber: number;
   onPrevPage: () => void;
@@ -62,7 +53,6 @@ interface ToolbarProps {
   onOpenMobileSidebar: () => void;
   isTwoSidePreview: boolean;
   onToggleTwoSidePreview: () => void;
-  onOpenReport: () => void;
 }
 
 const TOOL_BUTTONS: Array<{
@@ -107,14 +97,8 @@ export function Toolbar({
   onOpenSignatureModal,
   onOpenExtractModal,
   extractSelectionCount,
-  outputFilename,
-  onOutputFilenameChange,
-  onOutputFilenameBlur,
   onExport,
   isExporting,
-  themeMode,
-  resolvedTheme,
-  onCycleTheme,
   pageCount,
   activePageNumber,
   onPrevPage,
@@ -122,7 +106,6 @@ export function Toolbar({
   onOpenMobileSidebar,
   isTwoSidePreview,
   onToggleTwoSidePreview,
-  onOpenReport,
 }: ToolbarProps) {
   const [isMobileMoreOpen, setIsMobileMoreOpen] = useState(false);
 
@@ -255,24 +238,14 @@ export function Toolbar({
             </div>
           </div>
 
-          <input
-            type="text"
-            value={outputFilename}
-            onChange={(e) => onOutputFilenameChange(e.target.value)}
-            onBlur={onOutputFilenameBlur}
-            aria-label="Output PDF filename"
-            placeholder="edited-document.pdf"
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
-          />
-
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
               onClick={() => {
                 setIsMobileMoreOpen(false);
                 onOpenExtractModal();
               }}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
             >
               <Scissors className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
               Extract
@@ -285,7 +258,7 @@ export function Toolbar({
                 setIsMobileMoreOpen(false);
                 onMergePdf();
               }}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
             >
               <FilePlus className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
               Merge PDF
@@ -296,41 +269,19 @@ export function Toolbar({
                 setIsMobileMoreOpen(false);
                 onUploadNew();
               }}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
             >
               <FilePlus2 className="h-3.5 w-3.5" />
               New PDF
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setIsMobileMoreOpen(false);
-                onOpenReport();
-              }}
-              className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-            >
-              <Flag className="h-3.5 w-3.5" />
-              Report
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between pt-1">
-            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Theme
-            </span>
-            <ThemeToggle
-              themeMode={themeMode}
-              resolvedTheme={resolvedTheme}
-              onCycleTheme={onCycleTheme}
-            />
           </div>
         </div>
       )}
 
       {/* Full Laptop / Desktop Toolbar (md+) */}
-      <div className="hidden flex-wrap items-center justify-between gap-2 px-3 py-2 md:flex">
+      <div className="hidden items-center justify-between gap-2 px-3 py-2 md:flex">
         {/* Left: Brand + New/Merge */}
-        <div className="flex items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-2">
           <div className="flex items-center gap-2">
             <img
               src="./favicon.svg"
@@ -370,7 +321,7 @@ export function Toolbar({
         </div>
 
         {/* Center: Undo/Redo, Zoom, Tool Modes, 2-Side Preview, Sign, Extract */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="scrollbar-thin flex min-w-0 flex-1 items-center justify-center gap-2 overflow-x-auto py-0.5">
           <div className="flex items-center gap-0.5">
             <button
               type="button"
@@ -502,40 +453,13 @@ export function Toolbar({
           </button>
         </div>
 
-        {/* Right: Output Filename + Report + ThemeToggle + Done & Export */}
-        <div className="flex items-center gap-2">
-          <input
-            type="text"
-            value={outputFilename}
-            onChange={(e) => onOutputFilenameChange(e.target.value)}
-            onBlur={onOutputFilenameBlur}
-            aria-label="Output PDF filename"
-            placeholder="edited-document.pdf"
-            className="w-40 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-400 dark:focus:bg-slate-950 xl:w-44"
-          />
-
-          <button
-            type="button"
-            onClick={onOpenReport}
-            title="Report an issue or feedback"
-            aria-label="Send a report"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 dark:hover:text-white"
-          >
-            <Flag className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
-            <span className="hidden xl:inline">Report</span>
-          </button>
-
-          <ThemeToggle
-            themeMode={themeMode}
-            resolvedTheme={resolvedTheme}
-            onCycleTheme={onCycleTheme}
-          />
-
+        {/* Right: Done & Export */}
+        <div className="ml-auto flex shrink-0 items-center">
           <button
             type="button"
             onClick={onExport}
             disabled={isExporting}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isExporting ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />

@@ -14,6 +14,7 @@ export interface UseHistoryResult<T> {
   canUndo: boolean;
   canRedo: boolean;
   resetHistory: (initialState: T) => void;
+  pruneHistory: (transformSnapshot: (snapshot: T) => T | null) => void;
 }
 
 /**
@@ -97,6 +98,30 @@ export function useHistory<T>(initialState: T, maxHistory = 30): UseHistoryResul
     });
   }, []);
 
+  const pruneHistory = useCallback(
+    (transformSnapshot: (snapshot: T) => T | null) => {
+      setHistory((curr) => {
+        const pruneList = (items: T[]): T[] => {
+          const out: T[] = [];
+          for (const item of items) {
+            const next = transformSnapshot(item);
+            if (next !== null) {
+              out.push(next);
+            }
+          }
+          return out;
+        };
+
+        return {
+          past: pruneList(curr.past),
+          present: curr.present,
+          future: pruneList(curr.future),
+        };
+      });
+    },
+    [],
+  );
+
   return {
     state: history.present,
     setState,
@@ -105,5 +130,6 @@ export function useHistory<T>(initialState: T, maxHistory = 30): UseHistoryResul
     canUndo: history.past.length > 0,
     canRedo: history.future.length > 0,
     resetHistory,
+    pruneHistory,
   };
 }

@@ -4,6 +4,7 @@ import type {
   NormalizedRect,
   PageState,
 } from '../types/pdf';
+import { getContrastingTextHex } from './pdfTextExtractor';
 import { clampNormalizedRect } from './pdfValidation';
 
 export interface GroupSelectionState {
@@ -181,7 +182,7 @@ export function applyDeltaToSelection(
         xRatio: clampCoord(det.rect.xRatio + dxRatio),
         yRatio: clampCoord(det.rect.yRatio + dyRatio),
         fontSizeRatio: det.fontSizeRatio,
-        color: '#000000',
+        color: getContrastingTextHex(det.sampledBgHex),
         bgColor: det.sampledBgHex,
         isBold: false,
       });

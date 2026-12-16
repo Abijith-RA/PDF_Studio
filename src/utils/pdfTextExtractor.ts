@@ -29,6 +29,21 @@ function toHexByte(value: number): string {
     .padStart(2, '0');
 }
 
+export function isDarkHexColor(hex: string): boolean {
+  const cleaned = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return false;
+  }
+  const r = Number.parseInt(cleaned.slice(0, 2), 16);
+  const g = Number.parseInt(cleaned.slice(2, 4), 16);
+  const b = Number.parseInt(cleaned.slice(4, 6), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b < 140;
+}
+
+export function getContrastingTextHex(bgHex: string): string {
+  return isDarkHexColor(bgHex) ? '#ffffff' : '#000000';
+}
+
 interface CanvasPixelSnapshot {
   width: number;
   height: number;
@@ -53,10 +68,17 @@ function captureCanvasSnapshot(
   }
 }
 
-function sampleBackgroundHexFromSnapshot(
+/**
+ * Samples a ring just outside the text bounding box and picks the dominant
+ * color mode so white, cream, colored, and dark backgrounds are all matched
+ * accurately without mistaking dark backgrounds for ink.
+ */
+export function sampleBackgroundHexFromSnapshot(
   snapshot: CanvasPixelSnapshot | null,
-  cssX: number,
-  cssY: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
   viewportWidth: number,
 ): string {
   if (!snapshot || viewportWidth <= 0) {
@@ -64,24 +86,76 @@ function sampleBackgroundHexFromSnapshot(
   }
 
   const dpr = snapshot.width / viewportWidth;
-  const px = Math.round((cssX - 1) * dpr);
-  const py = Math.round((cssY - 1) * dpr);
+  const padCss = 2;
+  const x0 = minX - padCss;
+  const x1 = maxX + padCss;
+  const y0 = minY - padCss;
+  const y1 = maxY + padCss;
+  const midX = (minX + maxX) / 2;
+  const q1X = minX + (maxX - minX) * 0.25;
+  const q3X = minX + (maxX - minX) * 0.75;
+  const midY = (minY + maxY) / 2;
 
-  if (px < 0 || py < 0 || px >= snapshot.width || py >= snapshot.height) {
+  const sampleCoordsCss: Array<[number, number]> = [
+    [x0, y0],
+    [q1X, y0],
+    [midX, y0],
+    [q3X, y0],
+    [x1, y0],
+    [x0, y1],
+    [q1X, y1],
+    [midX, y1],
+    [q3X, y1],
+    [x1, y1],
+    [x0, midY],
+    [x1, midY],
+  ];
+
+  const buckets = new Map<
+    number,
+    { count: number; sumR: number; sumG: number; sumB: number }
+  >();
+
+  for (const [cssX, cssY] of sampleCoordsCss) {
+    const px = Math.min(snapshot.width - 1, Math.max(0, Math.round(cssX * dpr)));
+    const py = Math.min(snapshot.height - 1, Math.max(0, Math.round(cssY * dpr)));
+    const idx = (py * snapshot.width + px) * 4;
+    const r = snapshot.data[idx];
+    const g = snapshot.data[idx + 1];
+    const b = snapshot.data[idx + 2];
+    const a = snapshot.data[idx + 3];
+
+    if (a < 128) {
+      continue;
+    }
+
+    const bucketKey = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    const existing = buckets.get(bucketKey);
+    if (existing) {
+      existing.count += 1;
+      existing.sumR += r;
+      existing.sumG += g;
+      existing.sumB += b;
+    } else {
+      buckets.set(bucketKey, { count: 1, sumR: r, sumG: g, sumB: b });
+    }
+  }
+
+  let bestBucket: { count: number; sumR: number; sumG: number; sumB: number } | null =
+    null;
+  for (const bucket of buckets.values()) {
+    if (!bestBucket || bucket.count > bestBucket.count) {
+      bestBucket = bucket;
+    }
+  }
+
+  if (!bestBucket) {
     return '#ffffff';
   }
 
-  const idx = (py * snapshot.width + px) * 4;
-  const r = snapshot.data[idx];
-  const g = snapshot.data[idx + 1];
-  const b = snapshot.data[idx + 2];
-  const a = snapshot.data[idx + 3];
-
-  if (a < 128 || r + g + b < 240) {
-    return '#ffffff';
-  }
-
-  return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
+  return `#${toHexByte(bestBucket.sumR / bestBucket.count)}${toHexByte(
+    bestBucket.sumG / bestBucket.count,
+  )}${toHexByte(bestBucket.sumB / bestBucket.count)}`;
 }
 
 function canMergeHorizontalRuns(prev: RawTextBox, next: RawTextBox): boolean {
@@ -246,6 +320,8 @@ export async function extractPageTextItems(
       canvasSnapshot,
       line.minX,
       line.minY,
+      line.maxX,
+      line.maxY,
       viewport.width,
     );
 
