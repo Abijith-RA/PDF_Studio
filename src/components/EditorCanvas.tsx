@@ -2059,7 +2059,7 @@ export function EditorCanvas({
                       setDefaultTextSize(Math.min(144, Math.max(6, v)));
                     }
                   }}
-                  className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                  className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-base text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white sm:text-xs"
                 />
               </label>
               <label className="flex items-center gap-1.5">
@@ -2125,7 +2125,7 @@ export function EditorCanvas({
       {/* Scrollable Page Workspace */}
       <div
         ref={scrollContainerRef}
-        className="canvas-desk scrollbar-thin flex flex-1 items-start justify-center overflow-auto p-3 sm:p-6 lg:p-10"
+        className="canvas-desk scrollbar-thin flex flex-1 items-start justify-center overflow-auto px-3 pt-3 pb-16 sm:p-6 lg:p-10"
       >
         <div
           ref={stageRef}
