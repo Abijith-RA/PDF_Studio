@@ -116,12 +116,12 @@ export function useTheme(): UseThemeResult {
 
   const cycleTheme = useCallback(() => {
     setThemeModeState((prev) => {
-      const next: ThemeMode =
-        prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light';
+      const currentResolved = resolveThemeMode(prev, systemPrefersDark);
+      const next: ThemeMode = currentResolved === 'dark' ? 'light' : 'dark';
       persistThemeMode(next);
       return next;
     });
-  }, []);
+  }, [systemPrefersDark]);
 
   return {
     themeMode,

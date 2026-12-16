@@ -31,14 +31,13 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { ResolvedTheme, ThemeMode } from '../hooks/useTheme';
+import type { ResolvedTheme } from '../hooks/useTheme';
 import { ThemeToggle } from './ThemeToggle';
 
 interface UploadDropzoneProps {
   onFileSelected: (file: File) => void;
   isLoading: boolean;
   errorMessage: string | null;
-  themeMode: ThemeMode;
   resolvedTheme: ResolvedTheme;
   onCycleTheme: () => void;
   onOpenReport: () => void;
@@ -194,7 +193,6 @@ export function UploadDropzone({
   onFileSelected,
   isLoading,
   errorMessage,
-  themeMode,
   resolvedTheme,
   onCycleTheme,
   onOpenReport,
@@ -344,7 +342,6 @@ export function UploadDropzone({
             </nav>
 
             <ThemeToggle
-              themeMode={themeMode}
               resolvedTheme={resolvedTheme}
               onCycleTheme={onCycleTheme}
             />

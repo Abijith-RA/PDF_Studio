@@ -129,7 +129,7 @@ function getInitialResponsiveZoom(): number {
 }
 
 export function App() {
-  const { themeMode, resolvedTheme, cycleTheme } = useTheme();
+  const { resolvedTheme, cycleTheme } = useTheme();
   const [sourceBytesMap, setSourceBytesMap] = useState<Record<string, ArrayBuffer>>({});
   const [sourcePdfDocs, setSourcePdfDocs] = useState<Record<string, PDFDocumentProxy>>({});
   const sourcePdfDocsRef = useRef<Record<string, PDFDocumentProxy>>({});
@@ -1502,7 +1502,6 @@ export function App() {
           onFileSelected={(file) => void handleFileSelected(file)}
           isLoading={isLoadingFile || isRestoringSession}
           errorMessage={uploadError}
-          themeMode={themeMode}
           resolvedTheme={resolvedTheme}
           onCycleTheme={cycleTheme}
           onOpenReport={() => setIsReportModalOpen(true)}
@@ -1549,6 +1548,8 @@ export function App() {
               setIsTwoSidePreview((prev) => !prev);
               setSelectedOverlay(null);
             }}
+            resolvedTheme={resolvedTheme}
+            onCycleTheme={cycleTheme}
           />
 
           <div className="relative flex flex-1 overflow-hidden">

@@ -25,7 +25,9 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import type { ResolvedTheme } from '../hooks/useTheme';
 import type { EditorToolMode } from '../types/pdf';
+import { ThemeToggle } from './ThemeToggle';
 
 interface ToolbarProps {
   toolMode: EditorToolMode;
@@ -53,6 +55,8 @@ interface ToolbarProps {
   onOpenMobileSidebar: () => void;
   isTwoSidePreview: boolean;
   onToggleTwoSidePreview: () => void;
+  resolvedTheme: ResolvedTheme;
+  onCycleTheme: () => void;
 }
 
 const TOOL_BUTTONS: Array<{
@@ -106,6 +110,8 @@ export function Toolbar({
   onOpenMobileSidebar,
   isTwoSidePreview,
   onToggleTwoSidePreview,
+  resolvedTheme,
+  onCycleTheme,
 }: ToolbarProps) {
   const [isMobileMoreOpen, setIsMobileMoreOpen] = useState(false);
 
@@ -288,6 +294,16 @@ export function Toolbar({
               New PDF
             </button>
           </div>
+
+          <div className="flex items-center justify-between pt-0.5">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Appearance
+            </span>
+            <ThemeToggle
+              resolvedTheme={resolvedTheme}
+              onCycleTheme={onCycleTheme}
+            />
+          </div>
         </div>
       )}
 
@@ -466,8 +482,12 @@ export function Toolbar({
           </button>
         </div>
 
-        {/* Right: Done & Export */}
-        <div className="ml-auto flex shrink-0 items-center">
+        {/* Right: Classic Sun/Moon Toggle + Done & Export */}
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          <ThemeToggle
+            resolvedTheme={resolvedTheme}
+            onCycleTheme={onCycleTheme}
+          />
           <button
             type="button"
             onClick={onExport}
